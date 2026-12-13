@@ -81,9 +81,6 @@ function formatRelativeTime(date: Date | string): string {
   return new Date(date).toLocaleDateString();
 }
 
-const selectClass =
-  "h-10 rounded-xl border border-border bg-secondary/50 px-3 pr-8 text-sm text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 hover:border-primary/30";
-
 /* Lifecycle order for the mini phase-progress stepper. */
 const PHASE_ORDER = [
   "DISCOVERY",

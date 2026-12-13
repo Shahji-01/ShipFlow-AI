@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
-import { WorkflowStatus } from "@shipflow/database";
+import { ReviewStatus, WorkflowStatus } from "@shipflow/database";
 import { inngest } from "@shipflow/inngest";
+import { reconcileStalledWorkflow } from "../lib/workflow-status";
 
 /**
  * Workflow Router — Provides workflow status tracking, cancellation, and retry.
@@ -31,20 +32,25 @@ export const workflowRouter = createTRPCRouter({
       })
     )
     .query(async ({ ctx, input }) => {
-      const workflow = await ctx.db.workflow.findUnique({
+      const found = await ctx.db.workflow.findUnique({
         where: { id: input.workflowId },
       });
 
-      if (!workflow) {
+      if (!found) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Workflow not found",
         });
       }
 
+      // Abandoned runs (cancelled or interrupted background jobs) are settled
+      // here so callers never observe a permanently RUNNING workflow.
+      const workflow = await reconcileStalledWorkflow(ctx.db, found);
+
       const now = new Date();
       const startedAt = workflow.startedAt ?? workflow.createdAt;
-      const elapsedMs = now.getTime() - startedAt.getTime();
+      const endedAt = workflow.completedAt ?? now;
+      const elapsedMs = endedAt.getTime() - startedAt.getTime();
       const percentComplete =
         workflow.totalSteps > 0
           ? Math.round((workflow.completedSteps / workflow.totalSteps) * 100)
@@ -60,6 +66,7 @@ export const workflowRouter = createTRPCRouter({
         percentComplete,
         elapsedMs,
         error: workflow.errorMessage,
+        stalled: workflow.stalled,
         startedAt: workflow.startedAt,
         completedAt: workflow.completedAt,
         featureRequestId: workflow.featureRequestId,
@@ -88,7 +95,7 @@ export const workflowRouter = createTRPCRouter({
       })
     )
     .query(async ({ ctx, input }) => {
-      const workflow = await ctx.db.workflow.findFirst({
+      const found = await ctx.db.workflow.findFirst({
         where: {
           featureRequestId: input.featureRequestId,
           ...(input.type ? { type: input.type } : {}),
@@ -96,7 +103,11 @@ export const workflowRouter = createTRPCRouter({
         orderBy: { createdAt: "desc" },
       });
 
-      if (!workflow) return null;
+      if (!found) return null;
+
+      // Abandoned runs (cancelled or interrupted background jobs) are settled
+      // here so the UI never polls a permanently RUNNING workflow.
+      const workflow = await reconcileStalledWorkflow(ctx.db, found);
 
       const now = new Date();
       const startedAt = workflow.startedAt ?? workflow.createdAt;
@@ -117,6 +128,7 @@ export const workflowRouter = createTRPCRouter({
         percentComplete,
         elapsedMs,
         error: workflow.errorMessage,
+        stalled: workflow.stalled,
         startedAt: workflow.startedAt,
         completedAt: workflow.completedAt,
         featureRequestId: workflow.featureRequestId,
@@ -339,13 +351,32 @@ export const workflowRouter = createTRPCRouter({
             });
             const pr = task?.pullRequests[0];
             if (pr) {
+              // The ai-review function writes its result into an existing
+              // AIReview row, so one has to be created for this attempt and its
+              // id passed along with the event.
+              const latestReview = await ctx.db.aIReview.findFirst({
+                where: { pullRequestId: pr.id },
+                orderBy: { iteration: "desc" },
+                select: { iteration: true },
+              });
+              const iteration = (latestReview?.iteration ?? 0) + 1;
+
+              const review = await ctx.db.aIReview.create({
+                data: {
+                  pullRequestId: pr.id,
+                  iteration,
+                  status: ReviewStatus.PENDING,
+                },
+              });
+
               await inngest.send({
                 name: "review/pr.review",
                 data: {
                   pullRequestId: pr.id,
                   repositoryId: pr.repositoryId,
                   workspaceId: "",
-                  iteration: 1,
+                  iteration,
+                  reviewId: review.id,
                 },
               });
             }

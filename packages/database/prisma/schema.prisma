@@ -87,6 +87,13 @@ model Workspace {
   createdAt       DateTime              @default(now())
   updatedAt       DateTime              @updatedAt
   slackWebhookUrl String?
+  // Bring-your-own AI key (per workspace). When set, AI features use these
+  // credentials instead of the platform default. The key is encrypted at rest
+  // (AES-256-GCM); provider is "openai" | "anthropic"; model/baseUrl optional.
+  aiProvider      String?
+  aiApiKeyEnc     String?
+  aiModel         String?
+  aiBaseUrl       String?
   activities      Activity[]
   billing         BillingSubscription?
   notifications   Notification[]

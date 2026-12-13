@@ -1,7 +1,8 @@
 import { inngest } from "../client";
 import prisma, { WorkflowStatus, WorkflowType } from "@shipflow/database";
+import { NonRetriableError } from "inngest";
 import { Octokit } from "octokit";
-import { decryptSecret } from "../crypto";
+import { decryptSecret, SecretDecryptionError } from "../crypto";
 
 /**
  * Repository Analysis Inngest Workflow
@@ -109,14 +110,30 @@ export const repoAnalysis = inngest.createFunction(
         throw new Error(`Repository ${repositoryId} not found`);
       }
 
-      // Get an access token from workspace members
+      // Get an access token from workspace members. Tokens that can no longer be
+      // decrypted (ENCRYPTION_KEY rotated since they were stored) are skipped so
+      // one stale member doesn't block a workspace where others are still valid.
       let accessToken: string | null = null;
+      let undecryptableTokens = 0;
       for (const member of repository.project.workspace.members) {
         const ghAccount = member.user.accounts[0];
-        if (ghAccount?.accessToken) {
+        if (!ghAccount?.accessToken) continue;
+        try {
           accessToken = decryptSecret(ghAccount.accessToken);
           break;
+        } catch (err) {
+          if (err instanceof SecretDecryptionError) {
+            undecryptableTokens += 1;
+            continue;
+          }
+          throw err;
         }
+      }
+
+      if (!accessToken && undecryptableTokens > 0) {
+        throw new NonRetriableError(
+          `No usable GitHub credentials: ${undecryptableTokens} stored token(s) could not be decrypted because the server's encryption key changed. A workspace member must reconnect GitHub in Settings.`
+        );
       }
 
       return {

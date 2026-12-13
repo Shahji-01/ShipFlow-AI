@@ -163,6 +163,8 @@ export default function SettingsPage() {
   // carries repo access. An identity-only link is treated as not connected.
   const githubLinked = !!connections?.github;
   const githubConnected = !!connections?.githubRepoAccess;
+  // Linked with repo scope, but the stored token can't be decrypted anymore.
+  const githubNeedsReconnect = !!connections?.githubNeedsReconnect;
 
   const sessionUser = session?.user;
   const displayName = me?.name || sessionUser?.name || "ShipFlow User";
@@ -218,6 +220,37 @@ export default function SettingsPage() {
 
   const slackConnected = (workspace as { slackConnected?: boolean } | undefined)
     ?.slackConnected;
+
+  // Integrations — Bring-your-own AI key (workspace-scoped)
+  const aiConnected = (workspace as { aiConnected?: boolean } | undefined)
+    ?.aiConnected;
+  const aiProviderSaved = (
+    workspace as { aiProvider?: string | null } | undefined
+  )?.aiProvider;
+  const aiModelSaved = (workspace as { aiModel?: string | null } | undefined)
+    ?.aiModel;
+
+  const [aiProvider, setAiProvider] = useState<"openai" | "anthropic">("openai");
+  const [aiApiKey, setAiApiKey] = useState("");
+  const [aiModelInput, setAiModelInput] = useState("");
+  const [aiBaseUrlInput, setAiBaseUrlInput] = useState("");
+
+  const setAiCredentials = useMutation(
+    trpc.workspace.setAiCredentials.mutationOptions({
+      onSuccess: () => {
+        setAiApiKey("");
+        setAiModelInput("");
+        setAiBaseUrlInput("");
+        if (activeWorkspaceId) {
+          qc.invalidateQueries({
+            queryKey: trpc.workspace.getById.queryKey({
+              workspaceId: activeWorkspaceId,
+            }),
+          });
+        }
+      },
+    })
+  );
 
   // Account — password change & GitHub linking (BetterAuth client)
   const [currentPassword, setCurrentPassword] = useState("");
@@ -520,12 +553,14 @@ export default function SettingsPage() {
                       </span>
                       <div>
                         <p className="text-sm font-medium text-foreground">GitHub</p>
-                        <p className="text-xs text-muted-foreground">
+                        <p className={`text-xs ${githubNeedsReconnect ? "text-warning" : "text-muted-foreground"}`}>
                           {githubConnected
                             ? "Connected — repository tracking enabled"
-                            : githubLinked
-                              ? "Linked for sign-in only — reconnect to grant repository access"
-                              : "Connect to enable repository tracking"}
+                            : githubNeedsReconnect
+                              ? "Saved credentials can no longer be read — reconnect to restore repository access"
+                              : githubLinked
+                                ? "Linked for sign-in only — reconnect to grant repository access"
+                                : "Connect to enable repository tracking"}
                         </p>
                       </div>
                     </div>
@@ -540,7 +575,11 @@ export default function SettingsPage() {
                       <button
                         onClick={handleConnectGitHub}
                         disabled={githubLoading}
-                        className="inline-flex h-9 items-center justify-center rounded-lg border border-border bg-card px-4 text-sm font-medium text-foreground transition-colors hover:bg-secondary disabled:opacity-60"
+                        className={`inline-flex h-9 items-center justify-center rounded-lg border px-4 text-sm font-medium transition-colors disabled:opacity-60 ${
+                          githubNeedsReconnect
+                            ? "border-warning/40 bg-warning/10 text-warning hover:bg-warning/20"
+                            : "border-border bg-card text-foreground hover:bg-secondary"
+                        }`}
                       >
                         {githubLoading
                           ? "Redirecting…"
@@ -670,6 +709,7 @@ export default function SettingsPage() {
           )}
           {/* ─── Integrations ─── */}
           {activeTab === "integrations" && (
+            <>
             <div className="rounded-xl border border-border bg-card shadow-notion">
               <div className="border-b border-border px-6 py-4">
                 <h2 className="font-display text-base font-semibold text-foreground">
@@ -753,6 +793,172 @@ export default function SettingsPage() {
                 )}
               </div>
             </div>
+
+            {/* Bring-your-own AI key */}
+            <div className="rounded-xl border border-border bg-card shadow-notion">
+              <div className="border-b border-border px-6 py-4">
+                <h2 className="font-display text-base font-semibold text-foreground">
+                  AI Provider
+                </h2>
+                <p className="mt-0.5 text-sm text-muted-foreground">
+                  AI features (completeness analysis, PRD generation, task
+                  breakdown, and AI code review) run on your own API key — add an
+                  OpenAI or Anthropic key to enable them. Validated before
+                  saving and stored encrypted.
+                </p>
+              </div>
+              <div className="space-y-5 p-6">
+                {aiConnected ? (
+                  <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex items-center gap-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-4 py-3">
+                      <span className="flex h-2 w-2 rounded-full bg-emerald-500" />
+                      <p className="text-sm font-medium text-foreground">
+                        Using your {aiProviderSaved === "anthropic" ? "Anthropic" : "OpenAI"} key
+                        {aiModelSaved ? ` · ${aiModelSaved}` : ""}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      {setAiCredentials.isError && (
+                        <span className="text-sm text-destructive">
+                          {setAiCredentials.error.message}
+                        </span>
+                      )}
+                      <button
+                        onClick={() =>
+                          activeWorkspaceId &&
+                          setAiCredentials.mutate({
+                            workspaceId: activeWorkspaceId,
+                            provider: null,
+                            apiKey: null,
+                          })
+                        }
+                        disabled={setAiCredentials.isPending}
+                        className="inline-flex h-9 shrink-0 items-center justify-center rounded-lg border border-border bg-card px-4 text-sm font-medium text-foreground transition-colors hover:bg-secondary disabled:opacity-60"
+                      >
+                        {setAiCredentials.isPending ? "Working…" : "Disconnect"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-2">
+                      <span className="text-sm font-medium text-foreground">
+                        Provider
+                      </span>
+                      <div className="flex gap-2">
+                        {(["openai", "anthropic"] as const).map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => setAiProvider(p)}
+                            className={`inline-flex h-9 items-center justify-center rounded-lg border px-4 text-sm font-medium transition-colors ${
+                              aiProvider === p
+                                ? "border-primary bg-accent text-accent-foreground"
+                                : "border-border bg-card text-muted-foreground hover:bg-secondary"
+                            }`}
+                          >
+                            {p === "openai" ? "OpenAI" : "Anthropic"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <label
+                        htmlFor="ai-key"
+                        className="text-sm font-medium text-foreground"
+                      >
+                        API key
+                      </label>
+                      <input
+                        id="ai-key"
+                        type="password"
+                        autoComplete="off"
+                        value={aiApiKey}
+                        onChange={(e) => setAiApiKey(e.target.value)}
+                        placeholder={
+                          aiProvider === "openai" ? "sk-..." : "sk-ant-..."
+                        }
+                        className="h-10 w-full max-w-md rounded-lg border border-border bg-background px-3.5 text-sm text-foreground transition-colors focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        We run a quick test call to verify the key before saving.
+                        It&apos;s encrypted at rest and never shown again.
+                      </p>
+                    </div>
+
+                    <div className="grid gap-4 sm:grid-cols-2 sm:max-w-xl">
+                      <div className="space-y-2">
+                        <label
+                          htmlFor="ai-model"
+                          className="text-sm font-medium text-foreground"
+                        >
+                          Model{" "}
+                          <span className="text-muted-foreground">(optional)</span>
+                        </label>
+                        <input
+                          id="ai-model"
+                          value={aiModelInput}
+                          onChange={(e) => setAiModelInput(e.target.value)}
+                          placeholder={
+                            aiProvider === "openai"
+                              ? "gpt-4o-mini"
+                              : "claude-sonnet-4-6"
+                          }
+                          className="h-10 w-full rounded-lg border border-border bg-background px-3.5 text-sm text-foreground transition-colors focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <label
+                          htmlFor="ai-base"
+                          className="text-sm font-medium text-foreground"
+                        >
+                          Base URL{" "}
+                          <span className="text-muted-foreground">(optional)</span>
+                        </label>
+                        <input
+                          id="ai-base"
+                          value={aiBaseUrlInput}
+                          onChange={(e) => setAiBaseUrlInput(e.target.value)}
+                          placeholder="https://api.openai.com/v1"
+                          className="h-10 w-full rounded-lg border border-border bg-background px-3.5 text-sm text-foreground transition-colors focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <button
+                        onClick={() =>
+                          activeWorkspaceId &&
+                          aiApiKey.trim() &&
+                          setAiCredentials.mutate({
+                            workspaceId: activeWorkspaceId,
+                            provider: aiProvider,
+                            apiKey: aiApiKey.trim(),
+                            model: aiModelInput.trim() || null,
+                            baseUrl: aiBaseUrlInput.trim() || null,
+                          })
+                        }
+                        disabled={
+                          setAiCredentials.isPending ||
+                          !aiApiKey.trim() ||
+                          !activeWorkspaceId
+                        }
+                        className="inline-flex h-10 items-center justify-center rounded-lg bg-primary px-5 text-sm font-medium text-primary-foreground shadow-notion transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {setAiCredentials.isPending ? "Verifying…" : "Save & verify"}
+                      </button>
+                      {setAiCredentials.isError && (
+                        <span className="text-sm text-destructive">
+                          {setAiCredentials.error.message}
+                        </span>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+            </>
           )}
         </div>
       </div>

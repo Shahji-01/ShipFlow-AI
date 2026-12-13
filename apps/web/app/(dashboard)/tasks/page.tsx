@@ -211,13 +211,60 @@ export default function TaskBoardPage() {
   const { data: latestWorkflow } = useQuery(
     trpc.workflow.getLatestForFeature.queryOptions(
       { featureRequestId: selectedFeatureId!, type: "TASK_GENERATION" },
-      { enabled: !!selectedFeatureId, refetchInterval: 3000 }
+      {
+        enabled: !!selectedFeatureId,
+        // Tight polling while a run is live; keep a slower poll afterwards so a
+        // newly triggered run is still picked up.
+        refetchInterval: (query) => {
+          const status = query.state.data?.status;
+          return status === "RUNNING" || status === "PENDING" ? 3_000 : 8_000;
+        },
+      }
     )
   );
 
+  const workflowStatus = latestWorkflow?.status ?? null;
   const isGenerating =
-    latestWorkflow?.status === "RUNNING" ||
-    latestWorkflow?.status === "PENDING";
+    workflowStatus === "RUNNING" || workflowStatus === "PENDING";
+  const isFailed = workflowStatus === "FAILED";
+  const isCancelled = workflowStatus === "CANCELLED";
+  const hasWorkflowError = isFailed || isCancelled;
+
+  const cancelGeneration = useMutation(
+    trpc.workflow.cancel.mutationOptions({
+      onSuccess: () => {
+        qc.invalidateQueries({
+          queryKey: trpc.workflow.getLatestForFeature.queryKey(),
+        });
+        toast.warning("Task generation cancelled");
+      },
+      onError: (err) => {
+        toast.error(`Failed to cancel generation: ${err.message}`);
+      },
+    })
+  );
+
+  // Announce the outcome once, when a live run reaches a terminal state. Without
+  // this the spinner would simply vanish with no explanation.
+  const lastNotifiedRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (!latestWorkflow || !hasWorkflowError) return;
+
+    const key = `${latestWorkflow.id}:${latestWorkflow.status}`;
+    if (lastNotifiedRef.current === key) return;
+    lastNotifiedRef.current = key;
+
+    if (isCancelled) {
+      toast.warning("Task generation was cancelled", {
+        description: latestWorkflow.error ?? undefined,
+      });
+    } else {
+      toast.error("Task generation failed", {
+        description:
+          latestWorkflow.error ?? "The background job stopped unexpectedly.",
+      });
+    }
+  }, [latestWorkflow, hasWorkflowError, isCancelled]);
 
   // ── Drag-and-drop state ──────────────────────────────────────────────────────
   const [draggedTask, setDraggedTask] = useState<{
@@ -302,9 +349,6 @@ export default function TaskBoardPage() {
 
   const boardEmpty =
     !!selectedFeatureId && !tasksLoading && !tasksError && totalTasks === 0;
-
-  const selectClass =
-    "h-10 rounded-xl border border-border bg-secondary/50 px-3 pr-8 text-sm text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 hover:border-primary/30 disabled:cursor-not-allowed disabled:opacity-60";
 
   return (
     <div className="space-y-6">
@@ -522,7 +566,7 @@ export default function TaskBoardPage() {
       )}
 
       {/* Board empty — offer generation from PRD */}
-      {boardEmpty && !isGenerating && (
+      {boardEmpty && !isGenerating && !hasWorkflowError && (
         <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border bg-card/40 py-16 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-gradient-to-br from-primary/20 to-teal-500/5 text-primary">
             <svg className="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -567,6 +611,64 @@ export default function TaskBoardPage() {
           <p className="mt-1 max-w-sm text-sm text-primary/70">
             This usually takes 10-20 seconds. Grab a coffee!
           </p>
+          {latestWorkflow?.currentStep && (
+            <p className="mt-2 text-xs text-primary/60">
+              Step {latestWorkflow.completedSteps + 1} of{" "}
+              {latestWorkflow.totalSteps} · {latestWorkflow.currentStep}
+            </p>
+          )}
+          <button
+            onClick={() =>
+              latestWorkflow &&
+              cancelGeneration.mutate({ workflowId: latestWorkflow.id })
+            }
+            disabled={cancelGeneration.isPending || !latestWorkflow}
+            className="mt-5 inline-flex h-9 items-center justify-center rounded-lg border border-border bg-secondary/50 px-4 text-xs font-medium text-foreground transition-colors hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {cancelGeneration.isPending ? "Cancelling…" : "Cancel generation"}
+          </button>
+        </div>
+      )}
+
+      {/* Workflow Failed/Cancelled state */}
+      {boardEmpty && !isGenerating && hasWorkflowError && (
+        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-destructive/30 bg-destructive/5 py-16 text-center shadow-sm">
+          <div className={`flex items-center justify-center rounded-xl p-3 ${isFailed ? "bg-destructive/10 text-destructive" : "bg-muted text-muted-foreground"}`}>
+            <svg className="h-8 w-8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              {isFailed ? (
+                <>
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </>
+              ) : (
+                <>
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="4.93" y1="4.93" x2="19.07" y2="19.07" />
+                </>
+              )}
+            </svg>
+          </div>
+          <p className={`mt-4 text-sm font-medium ${isFailed ? "text-destructive" : "text-muted-foreground"}`}>
+            {isFailed ? "Task generation failed" : "Task generation cancelled"}
+          </p>
+          <p className={`mt-1 max-w-sm text-sm ${isFailed ? "text-destructive/70" : "text-muted-foreground/70"}`}>
+            {latestWorkflow?.error || "The background process did not complete successfully."}
+          </p>
+          <button
+            onClick={() =>
+              activeWorkspaceId &&
+              selectedFeatureId &&
+              generateFromPRD.mutate({
+                workspaceId: activeWorkspaceId,
+                featureRequestId: selectedFeatureId,
+              })
+            }
+            disabled={generateFromPRD.isPending || !activeWorkspaceId}
+            className={`mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-xl px-5 text-sm font-medium transition-all disabled:cursor-not-allowed disabled:opacity-50 ${isFailed ? "bg-destructive/10 text-destructive hover:bg-destructive/20" : "bg-secondary text-secondary-foreground hover:bg-secondary/80"}`}
+          >
+            {generateFromPRD.isPending ? "Generating…" : "Retry generation"}
+          </button>
         </div>
       )}
 

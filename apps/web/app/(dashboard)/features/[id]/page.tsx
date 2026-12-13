@@ -250,6 +250,8 @@ function PrdGenerationProgress({
   const status = workflow?.status ?? (starting ? "PENDING" : "PENDING");
   const isRunning = status === "RUNNING" || status === "PENDING";
   const isFailed = status === "FAILED";
+  const isCancelled = status === "CANCELLED";
+  const hasError = isFailed || isCancelled;
   const isComplete = status === "COMPLETED";
   const completedSteps = isComplete
     ? PRD_STEPS.length
@@ -271,9 +273,11 @@ function PrdGenerationProgress({
 
   const statusBadge = isComplete
     ? { label: "Completed", className: "border-success/30 bg-success/10 text-success" }
-    : isFailed
-      ? { label: "Failed", className: "border-destructive/30 bg-destructive/10 text-destructive" }
-      : { label: "Running", className: "border-primary/30 bg-primary/10 text-primary" };
+    : isCancelled
+      ? { label: "Cancelled", className: "border-muted/30 bg-muted/10 text-muted-foreground" }
+      : isFailed
+        ? { label: "Failed", className: "border-destructive/30 bg-destructive/10 text-destructive" }
+        : { label: "Running", className: "border-primary/30 bg-primary/10 text-primary" };
 
   return (
     <div className="space-y-5">
@@ -295,7 +299,7 @@ function PrdGenerationProgress({
         <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
           <div
             className={`h-full rounded-full transition-all duration-700 ease-out ${
-              isFailed ? "bg-destructive" : "bg-brand-gradient"
+              hasError ? "bg-destructive" : isCancelled ? "bg-muted-foreground" : "bg-brand-gradient"
             }`}
             style={{ width: `${percent}%` }}
           />
@@ -344,15 +348,15 @@ function PrdGenerationProgress({
       </ol>
 
       {/* Failure + retry */}
-      {isFailed && (
-        <div className="space-y-3 rounded-xl border border-destructive/20 bg-destructive/5 p-4">
-          <p className="flex items-start gap-2 text-sm text-destructive">
+      {hasError && (
+        <div className={`space-y-3 rounded-xl border p-4 ${isCancelled ? 'border-border bg-secondary/30' : 'border-destructive/20 bg-destructive/5'}`}>
+          <p className={`flex items-start gap-2 text-sm ${isCancelled ? 'text-muted-foreground' : 'text-destructive'}`}>
             <svg className="mt-0.5 h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="10" />
               <line x1="12" y1="8" x2="12" y2="12" />
               <line x1="12" y1="16" x2="12.01" y2="16" />
             </svg>
-            {workflow?.error ?? "PRD generation failed."}
+            {isCancelled ? "PRD generation was cancelled." : (workflow?.error ?? "PRD generation failed.")}
           </p>
           <button
             onClick={onRetry}

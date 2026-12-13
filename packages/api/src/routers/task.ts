@@ -4,6 +4,19 @@ import { TaskStatus, FeaturePhase, type PrismaClient } from "@shipflow/database"
 import { createTRPCRouter, workspaceProcedure } from "../trpc";
 import { inngest } from "@shipflow/inngest";
 import { transitionFeature } from "../lib/state-machine";
+import { resolveWorkspaceAiCredentials } from "../lib/ai-credentials";
+
+/** Shared guard: block AI workflows when the workspace has no BYOK key set. */
+async function assertWorkspaceHasAiKey(workspaceId: string) {
+  const credentials = await resolveWorkspaceAiCredentials(workspaceId);
+  if (!credentials) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message:
+        "Add your own OpenAI or Anthropic API key in Settings → Integrations to use AI features.",
+    });
+  }
+}
 
 /**
  * Zod schema for task title validation (1-120 characters).
@@ -413,6 +426,8 @@ export const taskRouter = createTRPCRouter({
         });
       }
 
+      await assertWorkspaceHasAiKey(input.workspaceId);
+
       // Send the Inngest event to trigger task generation
       await inngest.send({
         name: "prd/tasks.generate",
@@ -500,6 +515,8 @@ export const taskRouter = createTRPCRouter({
           message: "A PRD must exist before regenerating tasks.",
         });
       }
+
+      await assertWorkspaceHasAiKey(input.workspaceId);
 
       // Delete existing tasks for regeneration
       await ctx.db.task.deleteMany({

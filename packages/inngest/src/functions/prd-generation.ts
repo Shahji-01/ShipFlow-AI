@@ -2,6 +2,7 @@ import { inngest } from "../client";
 import prisma, { WorkflowStatus, WorkflowType, FeaturePhase } from "@shipflow/database";
 import { z } from "zod";
 import { aiGenerateObject } from "../ai";
+import { resolveWorkspaceAiCredentials } from "../ai-credentials";
 
 /**
  * PRD Generation Inngest Workflow
@@ -162,6 +163,8 @@ export const prdGeneration = inngest.createFunction(
         .map((c) => `Q: ${c.question}\nA: ${c.answer}`)
         .join("\n\n");
 
+      const credentials = await resolveWorkspaceAiCredentials(workspaceId);
+
       const { object } = await aiGenerateObject({
         schema: prdSchema,
         system: `You are a senior product manager creating a comprehensive Product Requirements Document (PRD). Generate a thorough, well-structured PRD from the feature request and any clarification responses provided.`,
@@ -173,6 +176,7 @@ Description: ${fr.description}
 ${clarificationContext ? `Additional clarification:\n${clarificationContext}` : ""}
 
 Generate all required sections: problem statement, goals, non-goals, user stories, acceptance criteria, edge cases, and success metrics. Each section must be non-empty and substantive.`,
+        credentials,
       });
 
       return object;

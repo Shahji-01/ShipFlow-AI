@@ -4,6 +4,7 @@ import { FeaturePhase, SourceChannel } from "@shipflow/database";
 import { createTRPCRouter, workspaceProcedure, rateLimitMiddleware } from "../trpc";
 import { inngest } from "@shipflow/inngest";
 import { analyzeFeatureRequest, suggestClarificationAnswer } from "../services/ai-analysis";
+import { resolveWorkspaceAiCredentials } from "../lib/ai-credentials";
 import { recordActivity } from "../services/activity";
 
 /**
@@ -439,11 +440,23 @@ export const featureRequestRouter = createTRPCRouter({
         });
       }
 
+      const credentials = await resolveWorkspaceAiCredentials(
+        input.workspaceId
+      );
+      if (!credentials) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Add your own OpenAI or Anthropic API key in Settings → Integrations to use AI features.",
+        });
+      }
+
       const answer = await suggestClarificationAnswer(
         clarification.featureRequest.title,
         clarification.featureRequest.description,
         clarification.question,
-        input.currentDraft
+        input.currentDraft,
+        credentials
       );
 
       return { answer };
@@ -521,6 +534,19 @@ export const featureRequestRouter = createTRPCRouter({
         });
       }
 
+      // Require the workspace's own AI key before starting the workflow, so the
+      // user gets an actionable error instead of a workflow that fails midway.
+      const credentials = await resolveWorkspaceAiCredentials(
+        input.workspaceId
+      );
+      if (!credentials) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Add your own OpenAI or Anthropic API key in Settings → Integrations to use AI features.",
+        });
+      }
+
       // Send the inngest event to trigger PRD generation
       await inngest.send({
         name: "feature/prd.generate",
@@ -588,11 +614,23 @@ export const featureRequestRouter = createTRPCRouter({
         skipped: c.skipped,
       }));
 
+      const credentials = await resolveWorkspaceAiCredentials(
+        input.workspaceId
+      );
+      if (!credentials) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Add your own OpenAI or Anthropic API key in Settings → Integrations to use AI features.",
+        });
+      }
+
       const analysis = await analyzeFeatureRequest(
         featureRequest.title,
         featureRequest.description,
         projectContext,
-        existingClarifications
+        existingClarifications,
+        credentials
       );
 
       // If the feature request is already complete, return immediately without creating clarifications

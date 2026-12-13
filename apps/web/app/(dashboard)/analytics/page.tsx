@@ -63,7 +63,8 @@ export default function AnalyticsPage() {
           Analytics
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Delivery-pipeline metrics for your workspace over the last 30 days
+          Delivery-pipeline metrics for your workspace. Figures are lifetime
+          totals unless a card says otherwise.
         </p>
       </div>
 
@@ -90,21 +91,42 @@ export default function AnalyticsPage() {
             <StatCard
               label="Total features"
               value={String(data.totalFeatures)}
+              sub="all time"
             />
             <StatCard
-              label="Shipped (30d)"
+              label={`Shipped (last ${data.windowDays}d)`}
               value={String(data.shipped.inWindow)}
-              sub={`${data.shipped.total} all-time`}
+              sub={`${data.shipped.total} all time`}
             />
             <StatCard
               label="Avg cycle time"
-              value={`${data.shipped.avgCycleTimeDays}d`}
-              sub="creation → shipped"
+              value={
+                data.shipped.avgCycleTimeDays === null
+                  ? "—"
+                  : `${data.shipped.avgCycleTimeDays}d`
+              }
+              sub={
+                data.shipped.avgCycleTimeDays === null
+                  ? data.shipped.missingDate > 0
+                    ? `${data.shipped.missingDate} shipped, no approval date recorded`
+                    : "no shipped features yet"
+                  : data.shipped.missingDate > 0
+                    ? `creation → shipped, ${data.shipped.measured} of ${data.shipped.total} features`
+                    : `creation → shipped, ${data.shipped.measured} feature${data.shipped.measured === 1 ? "" : "s"}`
+              }
             />
             <StatCard
-              label="AI review pass rate"
-              value={`${data.reviews.passRate}%`}
-              sub={`${data.reviews.completed} completed reviews`}
+              label={`AI review pass rate (${data.windowDays}d)`}
+              value={
+                data.reviews.passRate === null ? "—" : `${data.reviews.passRate}%`
+              }
+              sub={
+                data.reviews.completed === 0
+                  ? data.reviews.allTime.completed > 0
+                    ? `none completed in ${data.windowDays}d · ${data.reviews.allTime.completed} all time`
+                    : "no completed reviews yet"
+                  : `${data.reviews.completed} completed review${data.reviews.completed === 1 ? "" : "s"}`
+              }
             />
           </div>
 
@@ -144,20 +166,43 @@ export default function AnalyticsPage() {
             </div>
           </div>
 
-          {/* Review quality */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <StatCard
-              label="Total AI reviews"
-              value={String(data.reviews.total)}
-            />
-            <StatCard
-              label="Reviews with blocking issues"
-              value={String(data.reviews.withBlocking)}
-            />
-            <StatCard
-              label="Blocking-issue rate"
-              value={`${data.reviews.blockingRate}%`}
-            />
+          {/* Review quality — all figures cover the lookback window */}
+          <div>
+            <h2 className="font-display mb-4 text-base font-semibold text-foreground">
+              Review quality
+              <span className="ml-2 text-xs font-normal text-muted-foreground">
+                last {data.windowDays} days
+              </span>
+            </h2>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <StatCard
+                label="AI reviews"
+                value={String(data.reviews.total)}
+                sub={`${data.reviews.allTime.total} all time`}
+              />
+              <StatCard
+                label="Reviews with blocking issues"
+                value={String(data.reviews.withBlocking)}
+                sub={
+                  data.reviews.completed === 0
+                    ? "no completed reviews in window"
+                    : `of ${data.reviews.completed} completed`
+                }
+              />
+              <StatCard
+                label="Blocking-issue rate"
+                value={
+                  data.reviews.blockingRate === null
+                    ? "—"
+                    : `${data.reviews.blockingRate}%`
+                }
+                sub={
+                  data.reviews.completed === 0
+                    ? "no completed reviews in window"
+                    : undefined
+                }
+              />
+            </div>
           </div>
         </>
       )}

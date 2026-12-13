@@ -153,15 +153,19 @@ export default function GitHubSettingsPage() {
                 <InfoIcon className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
                 <div>
                   <p className="text-sm font-medium text-foreground">
-                    GitHub repository access required
+                    {connections?.githubNeedsReconnect
+                      ? "GitHub connection needs to be restored"
+                      : "GitHub repository access required"}
                   </p>
                   <p className="mt-1 text-sm text-muted-foreground">
-                    {connections?.github
-                      ? "Your GitHub account is linked for sign-in but hasn't granted repository access. Reconnect it to authorize repositories."
-                      : "Connect your GitHub account to authorize ShipFlow to access repositories."}
+                    {connections?.githubNeedsReconnect
+                      ? "Your saved GitHub credentials can no longer be read because the server's encryption key changed. Reconnecting re-authorizes GitHub and stores a fresh token — nothing else is affected."
+                      : connections?.github
+                        ? "Your GitHub account is linked for sign-in but hasn't granted repository access. Reconnect it to authorize repositories."
+                        : "Connect your GitHub account to authorize ShipFlow to access repositories."}
                   </p>
                   <Link
-                    href="/settings"
+                    href="/settings?tab=account"
                     className="mt-3 inline-flex h-9 items-center justify-center rounded-lg bg-brand-gradient px-4 text-sm font-semibold text-white shadow-glow transition-all hover:-translate-y-0.5"
                   >
                     {connections?.github ? "Reconnect in Settings" : "Connect in Settings"}

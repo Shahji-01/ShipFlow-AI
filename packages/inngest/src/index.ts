@@ -3,6 +3,7 @@ export {
   encryptSecret,
   decryptSecret,
   isEncrypted,
+  SecretDecryptionError,
 } from "./crypto";
 export type {
   ShipFlowEvents,

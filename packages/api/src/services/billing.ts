@@ -38,39 +38,145 @@ export interface UsageLimitResult {
 }
 
 /**
- * Gets or creates a billing subscription for a workspace.
- * New workspaces start on the FREE tier.
+ * Adds whole months to a date, clamping the day-of-month instead of overflowing
+ * into the next month. Plain `setMonth(getMonth() + 1)` turns Jan 31 into Mar 3,
+ * which would silently shift a workspace's renewal day every month.
+ */
+export function addMonths(date: Date, months: number): Date {
+  const result = new Date(date);
+  const targetDay = result.getDate();
+  result.setDate(1);
+  result.setMonth(result.getMonth() + months);
+  const daysInTargetMonth = new Date(
+    result.getFullYear(),
+    result.getMonth() + 1,
+    0
+  ).getDate();
+  result.setDate(Math.min(targetDay, daysInTargetMonth));
+  return result;
+}
+
+/**
+ * Rolls a billing period forward, one whole month at a time, until it contains
+ * `now`. Anchored on the original start date so the renewal day stays stable
+ * even if a workspace goes untouched for several months.
+ */
+export function advanceCycle(
+  start: Date,
+  end: Date,
+  now: Date = new Date()
+): { start: Date; end: Date } {
+  let cycleStart = new Date(start);
+  let cycleEnd = new Date(end);
+
+  // Degenerate stored data (end before start) — rebase onto a fresh month.
+  if (cycleEnd.getTime() <= cycleStart.getTime()) {
+    cycleStart = new Date(now);
+    return { start: cycleStart, end: addMonths(cycleStart, 1) };
+  }
+
+  let guard = 0;
+  while (cycleEnd.getTime() <= now.getTime() && guard < 1200) {
+    cycleStart = cycleEnd;
+    cycleEnd = addMonths(cycleStart, 1);
+    guard += 1;
+  }
+
+  return { start: cycleStart, end: cycleEnd };
+}
+
+/**
+ * Gets a billing subscription for a workspace, creating one on the FREE tier for
+ * new workspaces.
  *
- * @param db - Prisma client instance
- * @param workspaceId - The workspace ID
- * @returns The billing subscription record
+ * Also settles anything the stored row has outgrown, because nothing else does:
+ *
+ *  - **Expired cycle.** Cycle dates were only ever written on create/upgrade, so
+ *    once `billingCycleEnd` passed, the row froze. The UI then showed a cycle
+ *    that had already ended ("Resets in 0 days"), and because usage is counted
+ *    within the stored window, monthly credits never actually reset — a FREE
+ *    workspace that spent its 10 reviews stayed blocked permanently.
+ *  - **Scheduled cancellation.** `cancelSubscription` only stamps `cancelledAt`
+ *    and promises access "until the end of the billing cycle". With no job to
+ *    finish the job, the tier stayed PRO forever.
+ *
+ * Reconciling on read keeps every caller (routers, usage checks, workflows)
+ * consistent without depending on a cron. Usage logs are left in place: they
+ * fall outside the new window so they no longer count, and keeping them
+ * preserves history for analytics.
  */
 export async function getOrCreateSubscription(
   db: PrismaClient,
   workspaceId: string
 ) {
-  let subscription = await db.billingSubscription.findUnique({
+  const subscription = await db.billingSubscription.findUnique({
     where: { workspaceId },
   });
 
   if (!subscription) {
     const now = new Date();
-    const cycleEnd = new Date(now);
-    cycleEnd.setMonth(cycleEnd.getMonth() + 1);
-
-    subscription = await db.billingSubscription.create({
+    return await db.billingSubscription.create({
       data: {
         workspaceId,
         tier: BillingTier.FREE,
         aiReviewCredits: TIER_LIMITS[BillingTier.FREE].aiReviewCredits,
         maxRepositories: TIER_LIMITS[BillingTier.FREE].maxRepositories,
         billingCycleStart: now,
-        billingCycleEnd: cycleEnd,
+        billingCycleEnd: addMonths(now, 1),
       },
     });
   }
 
-  return subscription;
+  const now = new Date();
+  if (subscription.billingCycleEnd.getTime() > now.getTime()) {
+    return subscription;
+  }
+
+  const next = advanceCycle(
+    subscription.billingCycleStart,
+    subscription.billingCycleEnd,
+    now
+  );
+
+  // A cancellation scheduled for the end of the paid period is now due: the
+  // workspace drops to FREE limits rather than keeping Pro indefinitely.
+  const cancellationDue = !!subscription.cancelledAt;
+  const newTier = cancellationDue ? BillingTier.FREE : subscription.tier;
+  const tierLimits = TIER_LIMITS[newTier];
+
+  // Guarded on the cycle we just read, so concurrent requests can't advance the
+  // same subscription twice.
+  const settled = await db.billingSubscription.updateMany({
+    where: { workspaceId, billingCycleEnd: subscription.billingCycleEnd },
+    data: {
+      tier: newTier,
+      aiReviewCredits: tierLimits.aiReviewCredits,
+      maxRepositories: tierLimits.maxRepositories,
+      billingCycleStart: next.start,
+      billingCycleEnd: next.end,
+      nextRenewalDate: cancellationDue ? null : next.end,
+      ...(cancellationDue ? { cancelledAt: null, razorpaySubId: null } : {}),
+    },
+  });
+
+  if (settled.count === 0) {
+    // Another request settled it first — return whatever it wrote.
+    return (
+      (await db.billingSubscription.findUnique({ where: { workspaceId } })) ??
+      subscription
+    );
+  }
+
+  return {
+    ...subscription,
+    tier: newTier,
+    aiReviewCredits: tierLimits.aiReviewCredits,
+    maxRepositories: tierLimits.maxRepositories,
+    billingCycleStart: next.start,
+    billingCycleEnd: next.end,
+    nextRenewalDate: cancellationDue ? null : next.end,
+    ...(cancellationDue ? { cancelledAt: null, razorpaySubId: null } : {}),
+  };
 }
 
 /**
@@ -248,8 +354,7 @@ export async function upgradeSubscription(
   razorpayCustomerId?: string
 ): Promise<void> {
   const now = new Date();
-  const newCycleEnd = new Date(now);
-  newCycleEnd.setMonth(newCycleEnd.getMonth() + 1);
+  const newCycleEnd = addMonths(now, 1);
 
   const tierLimits = TIER_LIMITS[newTier];
 

@@ -25,23 +25,42 @@ function daysUntil(value: string | Date | null | undefined): number | null {
 
 /* ─── plan feature matrix ───────────────────────────────── */
 
-const FREE_FEATURES = [
-  "Up to 10 AI code reviews / month",
-  "2 connected repositories",
-  "PRD generation & task planning",
-  "Feature lifecycle tracking",
-  "Team workspace & roles",
-];
+/**
+ * Plan feature lists are built from the limits the server actually enforces
+ * (checkUsageLimit), not from fixed copy. The Pro card previously advertised
+ * "Unlimited AI code reviews" while the backend capped Pro at 100 per cycle.
+ */
+interface TierLimit {
+  aiReviewCredits: number;
+  maxRepositories: number;
+}
 
-const PRO_FEATURES = [
-  "Unlimited AI code reviews",
-  "Unlimited repositories",
-  "Priority AI processing",
-  "Advanced analytics",
-  "Custom review guidelines per project",
-  "Slack webhook notifications",
-  "Everything in Free",
-];
+const DEFAULT_LIMITS: { FREE: TierLimit; PRO: TierLimit } = {
+  FREE: { aiReviewCredits: 10, maxRepositories: 2 },
+  PRO: { aiReviewCredits: 100, maxRepositories: 20 },
+};
+
+function freeFeatures(limits: TierLimit): string[] {
+  return [
+    `Up to ${limits.aiReviewCredits} AI code reviews / month`,
+    `${limits.maxRepositories} connected repositories`,
+    "PRD generation & task planning",
+    "Feature lifecycle tracking",
+    "Team workspace & roles",
+  ];
+}
+
+function proFeatures(limits: TierLimit): string[] {
+  return [
+    `${limits.aiReviewCredits} AI code reviews / month`,
+    `Up to ${limits.maxRepositories} connected repositories`,
+    "Priority AI processing",
+    "Advanced analytics",
+    "Custom review guidelines per project",
+    "Slack webhook notifications",
+    "Everything in Free",
+  ];
+}
 
 /* ─── main page ─────────────────────────────────────────── */
 
@@ -125,6 +144,9 @@ export default function BillingPage() {
   }, [billingConfigured, createCheckout.isError, createCheckout.reset]);
 
   const resetDays = daysUntil(plan?.billingCycleEnd);
+  const tierLimits = plan?.tierLimits ?? DEFAULT_LIMITS;
+  const FREE_FEATURES = freeFeatures(tierLimits.FREE);
+  const PRO_FEATURES = proFeatures(tierLimits.PRO);
 
   if (!activeWorkspaceId) {
     return (
@@ -302,9 +324,9 @@ export default function BillingPage() {
               </p>
             )}
           </div>
-          {isPro && (
+          {isPro && plan && (
             <span className="rounded-full border border-primary/20 bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
-              Pro — unlimited
+              Pro — {plan.aiReviewCredits.toLocaleString()} reviews / cycle
             </span>
           )}
         </div>
@@ -319,15 +341,15 @@ export default function BillingPage() {
           <div className="space-y-5">
             <UsageBar label="AI Reviews" icon="review"
               used={usage.aiReviews.used} limit={usage.aiReviews.limit}
-              remaining={usage.aiReviews.remaining} isPro={isPro} />
+              remaining={usage.aiReviews.remaining} />
             <UsageBar label="Repositories" icon="repo"
               used={usage.repositories.used} limit={usage.repositories.limit}
-              remaining={usage.repositories.remaining} isPro={isPro} />
+              remaining={usage.repositories.remaining} />
           </div>
         )}
 
         {/* Limit warning */}
-        {!isPro && !usageLoading && usage && (() => {
+        {!usageLoading && usage && (() => {
           const aiReached = usage.aiReviews.limit > 0 && usage.aiReviews.used >= usage.aiReviews.limit;
           const repoReached = usage.repositories.limit > 0 && usage.repositories.used >= usage.repositories.limit;
           const aiNear = !aiReached && usage.aiReviews.limit > 0 && usage.aiReviews.used / usage.aiReviews.limit >= 0.8;
@@ -348,19 +370,25 @@ export default function BillingPage() {
                     {reached ? `Limit reached for ${which}` : `Approaching limit for ${which}`}
                   </p>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    {reached ? "Further usage is blocked until the cycle resets. Upgrade to Pro for unlimited access." : "Upgrade to Pro to avoid interruptions."}
+                    {reached
+                      ? isPro
+                        ? "Further usage is blocked until the cycle resets."
+                        : "Further usage is blocked until the cycle resets. Upgrade to Pro for a higher limit."
+                      : isPro
+                        ? "Usage resets at the start of the next cycle."
+                        : "Upgrade to Pro to avoid interruptions."}
                   </p>
                 </div>
               </div>
-              {isAdmin ? (
+              {!isPro && isAdmin ? (
                 <button onClick={() => createCheckout.mutate({ workspaceId: activeWorkspaceId })}
                   disabled={createCheckout.isPending || !billingConfigured}
                   className="inline-flex h-9 shrink-0 items-center justify-center rounded-xl bg-brand-gradient px-4 text-sm font-semibold text-white shadow-glow transition-all hover:opacity-90 disabled:opacity-50">
                   {createCheckout.isPending ? "Processing…" : "Upgrade to Pro"}
                 </button>
-              ) : (
+              ) : !isPro ? (
                 <span className="shrink-0 text-xs text-muted-foreground">Ask an admin to upgrade.</span>
-              )}
+              ) : null}
             </div>
           );
         })()}
@@ -467,10 +495,10 @@ function PageHeader() {
 }
 
 function UsageBar({
-  label, icon, used, limit, remaining, isPro,
+  label, icon, used, limit, remaining,
 }: {
   label: string; icon: "review" | "repo";
-  used: number; limit: number; remaining: number; isPro: boolean;
+  used: number; limit: number; remaining: number;
 }) {
   const percentage = limit > 0 ? Math.round((used / limit) * 100) : 0;
   const isNear = percentage >= 80;
@@ -492,30 +520,23 @@ function UsageBar({
           <span className="text-sm font-medium text-foreground">{label}</span>
         </div>
         <span className={`text-sm tabular-nums ${isReached ? "font-semibold text-destructive" : isNear ? "font-semibold text-warning" : "text-muted-foreground"}`}>
-          {isPro ? `${used.toLocaleString()} used` : `${used.toLocaleString()} / ${limit.toLocaleString()}`}
+          {used.toLocaleString()} / {limit.toLocaleString()}
         </span>
       </div>
-      {!isPro && (
-        <>
-          <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-            <div
-              className={`h-2 rounded-full transition-all duration-500 ${
-                isReached ? "bg-destructive" : isNear ? "bg-gradient-to-r from-warning to-amber-400" : "bg-brand-gradient"
-              }`}
-              style={{ width: `${Math.min(percentage, 100)}%` }}
-            />
-          </div>
-          <div className="flex justify-between text-xs text-muted-foreground">
-            <span className={isReached ? "text-destructive" : isNear ? "text-warning" : ""}>{percentage}% used</span>
-            <span>{remaining.toLocaleString()} remaining</span>
-          </div>
-        </>
-      )}
-      {isPro && (
-        <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-          <div className="h-2 w-full rounded-full bg-brand-gradient opacity-30" />
-        </div>
-      )}
+      {/* Bar reflects real consumption on every tier. It used to render a full
+          width bar for Pro regardless of usage, so "0 used" looked maxed out. */}
+      <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+        <div
+          className={`h-2 rounded-full transition-all duration-500 ${
+            isReached ? "bg-destructive" : isNear ? "bg-gradient-to-r from-warning to-amber-400" : "bg-brand-gradient"
+          }`}
+          style={{ width: `${Math.min(percentage, 100)}%` }}
+        />
+      </div>
+      <div className="flex justify-between text-xs text-muted-foreground">
+        <span className={isReached ? "text-destructive" : isNear ? "text-warning" : ""}>{percentage}% used</span>
+        <span>{remaining.toLocaleString()} remaining</span>
+      </div>
     </div>
   );
 }

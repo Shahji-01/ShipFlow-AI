@@ -15,6 +15,29 @@ const ALGORITHM = "aes-256-gcm";
 const VERSION = "v1";
 const IV_LENGTH = 12; // 96-bit nonce recommended for GCM
 
+/**
+ * Raised when a stored secret cannot be decrypted with the current key.
+ *
+ * Node's underlying message for a failed GCM auth-tag check is
+ * "Unsupported state or unable to authenticate data", which is meaningless to a
+ * user and, worse, was leaking straight into the UI. In practice this always
+ * means the ciphertext was written under a different ENCRYPTION_KEY (the key was
+ * rotated or regenerated) or the stored value was truncated. The plaintext is
+ * unrecoverable, so every call site should treat it as "this secret is gone,
+ * ask the user to reconnect" rather than as a transient failure.
+ */
+export class SecretDecryptionError extends Error {
+  readonly cause?: unknown;
+
+  constructor(cause?: unknown) {
+    super(
+      "Stored secret could not be decrypted. It was encrypted with a different ENCRYPTION_KEY than the one currently configured, so the value is unrecoverable and the secret must be re-entered or reconnected."
+    );
+    this.name = "SecretDecryptionError";
+    this.cause = cause;
+  }
+}
+
 function getKey(): Buffer {
   const secret = process.env.ENCRYPTION_KEY;
   if (!secret || secret.length < 16) {
@@ -60,17 +83,24 @@ export function decryptSecret(token: string): string {
 
   const [, ivB64, tagB64, dataB64] = parts;
   const key = getKey();
-  const iv = Buffer.from(ivB64, "base64");
-  const authTag = Buffer.from(tagB64, "base64");
-  const encrypted = Buffer.from(dataB64, "base64");
 
-  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-  decipher.setAuthTag(authTag);
-  const decrypted = Buffer.concat([
-    decipher.update(encrypted),
-    decipher.final(),
-  ]);
-  return decrypted.toString("utf8");
+  try {
+    const iv = Buffer.from(ivB64, "base64");
+    const authTag = Buffer.from(tagB64, "base64");
+    const encrypted = Buffer.from(dataB64, "base64");
+
+    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([
+      decipher.update(encrypted),
+      decipher.final(),
+    ]);
+    return decrypted.toString("utf8");
+  } catch (err) {
+    // Normalized so call sites can distinguish "key rotated / value corrupt"
+    // from a genuine bug, and never surface Node's opaque GCM message.
+    throw new SecretDecryptionError(err);
+  }
 }
 
 /** Whether a value appears to already be encrypted by this module. */

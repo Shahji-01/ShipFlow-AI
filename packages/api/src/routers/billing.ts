@@ -10,6 +10,7 @@ import {
 import {
   getOrCreateSubscription,
   getCurrentUsage,
+  addMonths,
   TIER_LIMITS,
   USAGE_TYPES,
 } from "../services/billing";
@@ -64,6 +65,12 @@ export const billingRouter = createTRPCRouter({
         cancelledAt: subscription.cancelledAt,
         razorpaySubId: subscription.razorpaySubId,
         billingConfigured,
+        // The limits actually enforced by checkUsageLimit, so the plan cards can
+        // state real numbers instead of hardcoded marketing copy.
+        tierLimits: {
+          FREE: TIER_LIMITS[BillingTier.FREE],
+          PRO: TIER_LIMITS[BillingTier.PRO],
+        },
       };
     }),
 
@@ -276,8 +283,7 @@ export const billingRouter = createTRPCRouter({
 
         // Upgrade the workspace to PRO.
         const now = new Date();
-        const newCycleEnd = new Date(now);
-        newCycleEnd.setMonth(newCycleEnd.getMonth() + 1);
+        const newCycleEnd = addMonths(now, 1);
 
         const tierLimits = TIER_LIMITS[BillingTier.PRO];
 

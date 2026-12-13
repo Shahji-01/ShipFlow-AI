@@ -1,6 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
+import { decryptSecret } from "../lib/crypto";
 
 export const userRouter = createTRPCRouter({
   /**
@@ -29,22 +30,43 @@ export const userRouter = createTRPCRouter({
   }),
 
   /**
-   * Return which OAuth providers the current user has linked (e.g. GitHub).
+   * Return which OAuth providers the current user has linked (e.g. GitHub),
+   * and whether each link is actually usable.
+   *
+   * Scope alone isn't enough to call a connection healthy: tokens are stored
+   * encrypted, so one written under a previous ENCRYPTION_KEY still has the
+   * right scope but can never be decrypted. Reporting that as "Connected" left
+   * the user with a repository page that errored and no way to fix it, so the
+   * token is test-decrypted here and a broken link is reported as such.
    */
   connections: protectedProcedure.query(async ({ ctx }) => {
     const accounts = await ctx.db.account.findMany({
       where: { userId: ctx.session.user.id },
-      select: { provider: true, scope: true },
+      select: { provider: true, scope: true, accessToken: true },
     });
     const github = accounts.find((a) => a.provider === "github");
     const githubScopes =
       github?.scope?.split(",").map((s) => s.trim().toLowerCase()) ?? [];
     // Repository tracking / PR reviews require the `repo` scope. An identity
     // -only link (read:user, user:email) is not a usable GitHub connection.
-    const githubRepoAccess = githubScopes.includes("repo");
+    const hasRepoScope = githubScopes.includes("repo");
+
+    let githubTokenReadable = false;
+    if (github?.accessToken) {
+      try {
+        githubTokenReadable = !!decryptSecret(github.accessToken);
+      } catch {
+        // SecretDecryptionError — the stored token is unrecoverable.
+        githubTokenReadable = false;
+      }
+    }
+
     return {
       github: !!github,
-      githubRepoAccess,
+      // Only true when the link can actually be used to call GitHub.
+      githubRepoAccess: hasRepoScope && githubTokenReadable,
+      /** Linked with the right scope, but the stored token can't be decrypted. */
+      githubNeedsReconnect: !!github && hasRepoScope && !githubTokenReadable,
     };
   }),
 

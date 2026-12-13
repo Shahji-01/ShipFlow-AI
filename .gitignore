@@ -32,3 +32,14 @@ pnpm-debug.log*
 
 # Coverage
 coverage
+
+# Tooling metadata
+.hallmark
+
+# TypeScript incremental build cache
+*.tsbuildinfo
+
+# Local demo / interview prep docs (not part of the product)
+DEMO_*.md
+INTERVIEW_PREP.md
+VIDEO_SCRIPT.md

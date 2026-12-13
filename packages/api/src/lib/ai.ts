@@ -20,23 +20,7 @@ import type { z } from "zod";
  */
 const PROVIDER = (process.env.AI_PROVIDER ?? "openai").toLowerCase();
 
-export const AI_MODEL_NAME =
-  PROVIDER === "anthropic"
-    ? process.env.ANTHROPIC_MODEL?.trim() || "claude-sonnet-4-6"
-    : process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini";
-
 const ANTHROPIC_BASE_URL = process.env.ANTHROPIC_BASE_URL;
-
-/**
- * Whether we're talking to the FreeModel Claude proxy. FreeModel gates its
- * generation endpoint behind an "official Claude Code client" check that
- * inspects request headers AND the leading system prompt — see
- * CLAUDE_CODE_IDENTITY below and the headers set in buildModel().
- */
-export const IS_FREEMODEL =
-  PROVIDER === "anthropic" &&
-  !!ANTHROPIC_BASE_URL &&
-  ANTHROPIC_BASE_URL.includes("freemodel.dev");
 
 /**
  * FreeModel only serves generations to requests that look like the official
@@ -80,12 +64,52 @@ const freeModelFetch: typeof fetch = async (input, init) => {
   return fetch(input, init);
 };
 
-function buildModel(): LanguageModel {
-  if (PROVIDER === "anthropic") {
+/**
+ * Per-request AI credentials. When a workspace brings its own key, these are
+ * resolved (and decrypted) from the workspace and passed to `aiGenerateObject`.
+ * Any field left undefined falls back to the platform default (env).
+ */
+export interface AiCredentials {
+  provider?: string | null;
+  apiKey?: string | null;
+  model?: string | null;
+  baseUrl?: string | null;
+}
+
+/** Whether a base URL points at the FreeModel Claude proxy. */
+function isFreeModelBase(baseUrl?: string | null): boolean {
+  return (
+    !!baseUrl &&
+    (baseUrl.includes("freemodel.dev") || baseUrl.includes("aerolink.lat"))
+  );
+}
+
+/**
+ * Build a model instance from explicit credentials, falling back to env for any
+ * field not provided. Used both for the shared default model and for per-request
+ * bring-your-own-key calls.
+ */
+export function buildModelFrom(creds?: AiCredentials): {
+  model: LanguageModel;
+  isFreeModel: boolean;
+  modelName: string;
+} {
+  const provider = (creds?.provider ?? PROVIDER).toLowerCase();
+
+  if (provider === "anthropic") {
+    const baseURL = creds?.baseUrl ?? ANTHROPIC_BASE_URL;
+    const modelName =
+      creds?.model?.trim() ||
+      process.env.ANTHROPIC_MODEL?.trim() ||
+      "claude-sonnet-4-6";
+    const isFreeModel = isFreeModelBase(baseURL);
     const anthropic = createAnthropic({
-      apiKey: process.env.ANTHROPIC_API_KEY ?? process.env.OPENAI_API_KEY,
-      ...(ANTHROPIC_BASE_URL ? { baseURL: ANTHROPIC_BASE_URL } : {}),
-      ...(IS_FREEMODEL
+      apiKey:
+        creds?.apiKey ??
+        process.env.ANTHROPIC_API_KEY ??
+        process.env.OPENAI_API_KEY,
+      ...(baseURL ? { baseURL } : {}),
+      ...(isFreeModel
         ? {
             headers: {
               "x-app": "cli",
@@ -96,20 +120,19 @@ function buildModel(): LanguageModel {
           }
         : {}),
     });
-    return anthropic(AI_MODEL_NAME);
+    return { model: anthropic(modelName), isFreeModel, modelName };
   }
 
+  const baseURL = creds?.baseUrl ?? process.env.OPENAI_BASE_URL;
+  const modelName =
+    creds?.model?.trim() || process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini";
   const openai = createOpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
-    ...(process.env.OPENAI_BASE_URL
-      ? { baseURL: process.env.OPENAI_BASE_URL }
-      : {}),
+    apiKey: creds?.apiKey ?? process.env.OPENAI_API_KEY,
+    ...(baseURL ? { baseURL } : {}),
   });
-  return openai(AI_MODEL_NAME);
+  return { model: openai.chat(modelName), isFreeModel: false, modelName };
 }
 
-/** Shared AI SDK model instance used across services. */
-export const aiModel: LanguageModel = buildModel();
 
 /** Extract a JSON object from a model's text response (tolerates code fences). */
 function extractJson(text: string): string {
@@ -161,14 +184,25 @@ export async function aiGenerateObject<SCHEMA extends z.ZodTypeAny>(opts: {
   schema: SCHEMA;
   prompt: string;
   system?: string;
+  /** Optional per-workspace credentials (bring-your-own-key). */
+  credentials?: AiCredentials;
 }): Promise<{ object: z.infer<SCHEMA> }> {
+  // Bring-your-own-key is required: AI features run only on the workspace's own
+  // provider key. There is no platform fallback.
+  if (!opts.credentials?.apiKey) {
+    throw new Error(
+      "No AI provider key is configured for this workspace. Add your own OpenAI or Anthropic API key in Settings → Integrations to use AI features."
+    );
+  }
+  const { model, isFreeModel } = buildModelFrom(opts.credentials);
+
   const jsonSchema = zodToJsonSchema(opts.schema, { target: "openApi3" });
-  const ccPrefix = IS_FREEMODEL ? `${CLAUDE_CODE_IDENTITY}\n\n` : "";
+  const ccPrefix = isFreeModel ? `${CLAUDE_CODE_IDENTITY}\n\n` : "";
   const system = `${ccPrefix}${opts.system ? opts.system + "\n\n" : ""}Respond with ONLY a single valid JSON object — no prose, no explanations, no markdown code fences — that strictly conforms to this JSON Schema:\n${JSON.stringify(jsonSchema)}`;
 
   let streamError: unknown = null;
   const result = streamText({
-    model: aiModel,
+    model,
     system,
     prompt: opts.prompt,
     onError: ({ error }) => {

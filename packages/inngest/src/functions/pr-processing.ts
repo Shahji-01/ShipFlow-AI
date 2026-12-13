@@ -1,7 +1,8 @@
 import { inngest } from "../client";
 import prisma, { WorkflowStatus, WorkflowType, PRStatus } from "@shipflow/database";
+import { NonRetriableError } from "inngest";
 import { Octokit } from "octokit";
-import { decryptSecret } from "../crypto";
+import { decryptSecret, SecretDecryptionError } from "../crypto";
 
 /**
  * PR Processing Inngest Workflow
@@ -152,7 +153,19 @@ export const prProcessing = inngest.createFunction(
         return null;
       }
 
-      const octokit = new Octokit({ auth: decryptSecret(account.accessToken) });
+      let token: string;
+      try {
+        token = decryptSecret(account.accessToken);
+      } catch (err) {
+        if (err instanceof SecretDecryptionError) {
+          throw new NonRetriableError(
+            "Stored GitHub token could not be decrypted because the server's encryption key changed. Reconnect GitHub in Settings."
+          );
+        }
+        throw err;
+      }
+
+      const octokit = new Octokit({ auth: token });
       const [owner, repo] = data.fullName.split("/");
       if (!owner || !repo) return null;
 

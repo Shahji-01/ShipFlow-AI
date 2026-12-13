@@ -9,6 +9,7 @@ import {
   roleGuardedProcedure,
 } from "../trpc";
 import { encryptSecret } from "../lib/crypto";
+import { aiGenerateObject } from "../lib/ai";
 import { sendSlackMessage } from "../services/slack";
 import { sendEmail, emailLayout } from "../services/email";
 import { inngest } from "@shipflow/inngest";
@@ -296,6 +297,75 @@ export const workspaceRouter = createTRPCRouter({
     }),
 
   /**
+   * Configure the workspace's bring-your-own AI key. ADMIN only.
+   *
+   * When set, all AI features (completeness analysis, PRD/task generation, AI
+   * review) use these credentials instead of the platform default. The key is
+   * validated with a tiny live call before being encrypted and persisted. Pass
+   * `apiKey: null` to disconnect and fall back to the platform default.
+   */
+  setAiCredentials: roleGuardedProcedure(Permission.MANAGE_WORKSPACE_SETTINGS)
+    .input(
+      z.object({
+        workspaceId: z.string(),
+        provider: z.enum(["openai", "anthropic"]).nullable(),
+        apiKey: z.string().min(8).max(300).nullable(),
+        model: z.string().trim().max(100).nullable().optional(),
+        baseUrl: z.string().url().max(300).nullable().optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      // Disconnect → clear all BYOK fields.
+      if (input.apiKey === null) {
+        await ctx.db.workspace.update({
+          where: { id: input.workspaceId },
+          data: {
+            aiProvider: null,
+            aiApiKeyEnc: null,
+            aiModel: null,
+            aiBaseUrl: null,
+          },
+        });
+        return { connected: false };
+      }
+
+      const provider = input.provider ?? "openai";
+      const model = input.model?.trim() || undefined;
+      const baseUrl = input.baseUrl?.trim() || undefined;
+      const credentials = { provider, apiKey: input.apiKey, model, baseUrl };
+
+      // Validate the key with a minimal live call before persisting, so the
+      // user finds out immediately if it's wrong (mirrors the Slack test send).
+      try {
+        await aiGenerateObject({
+          schema: z.object({ ok: z.boolean() }),
+          system: "You are a connectivity check. Reply with JSON only.",
+          prompt: 'Respond with exactly {"ok": true}.',
+          credentials,
+        });
+      } catch (err) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `That API key could not be used: ${
+            err instanceof Error ? err.message : "unknown error"
+          }`,
+        });
+      }
+
+      await ctx.db.workspace.update({
+        where: { id: input.workspaceId },
+        data: {
+          aiProvider: provider,
+          aiApiKeyEnc: encryptSecret(input.apiKey),
+          aiModel: model ?? null,
+          aiBaseUrl: baseUrl ?? null,
+        },
+      });
+
+      return { connected: true, provider, model: model ?? null };
+    }),
+
+  /**
    * Delete a workspace. ADMIN only.
    * Cascades to all related data.
    */
@@ -335,10 +405,15 @@ export const workspaceRouter = createTRPCRouter({
         });
       }
 
-      // Never expose the raw (encrypted) Slack webhook URL to clients — only
-      // surface whether an integration is configured.
-      const { slackWebhookUrl, ...rest } = workspace;
-      return { ...rest, slackConnected: !!slackWebhookUrl };
+      // Never expose stored secrets to clients — only surface whether an
+      // integration is configured. The AI provider/model/base URL are not
+      // secret, so they're returned to drive the settings UI.
+      const { slackWebhookUrl, aiApiKeyEnc, ...rest } = workspace;
+      return {
+        ...rest,
+        slackConnected: !!slackWebhookUrl,
+        aiConnected: !!aiApiKeyEnc,
+      };
     }),
 
   /**

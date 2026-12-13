@@ -1,7 +1,9 @@
 import { inngest } from "../client";
 import prisma, { WorkflowStatus, WorkflowType, TaskStatus } from "@shipflow/database";
+import { NonRetriableError } from "inngest";
 import { z } from "zod";
 import { aiGenerateObject } from "../ai";
+import { resolveWorkspaceAiCredentials } from "../ai-credentials";
 
 /**
  * Task Generation Inngest Workflow
@@ -37,12 +39,31 @@ interface PRDData {
 
 const TOTAL_STEPS = 4;
 
+/**
+ * Abort the run if the workflow was cancelled while a previous step was in
+ * flight. Without this, a user-cancelled run keeps going and eventually
+ * overwrites the CANCELLED status with COMPLETED, so the UI would flip back to
+ * a success state after the user explicitly stopped it.
+ */
+async function assertNotCancelled(workflowId: string) {
+  const current = await prisma.workflow.findUnique({
+    where: { id: workflowId },
+    select: { status: true },
+  });
+
+  if (!current || current.status === WorkflowStatus.CANCELLED) {
+    throw new NonRetriableError("Task generation was cancelled.");
+  }
+}
+
 async function updateWorkflowProgress(
   workflowId: string,
   stepName: string,
   completedSteps: number,
   status?: WorkflowStatus
 ) {
+  await assertNotCancelled(workflowId);
+
   await prisma.workflow.update({
     where: { id: workflowId },
     data: {
@@ -54,11 +75,47 @@ async function updateWorkflowProgress(
   });
 }
 
+/**
+ * Mark the in-flight TASK_GENERATION workflow as FAILED so the UI stops showing
+ * an indefinite "Generating tasks…" spinner. Cancelled workflows are left
+ * untouched — cancellation is already a terminal state the UI can explain.
+ */
+async function markTaskWorkflowFailed(prdId: string, message: string) {
+  const prd = await prisma.pRD.findUnique({
+    where: { id: prdId },
+    select: { featureRequestId: true },
+  });
+
+  if (!prd?.featureRequestId) return;
+
+  await prisma.workflow.updateMany({
+    where: {
+      featureRequestId: prd.featureRequestId,
+      type: WorkflowType.TASK_GENERATION,
+      status: { in: [WorkflowStatus.RUNNING, WorkflowStatus.PENDING] },
+    },
+    data: {
+      status: WorkflowStatus.FAILED,
+      errorMessage: message,
+      completedAt: new Date(),
+    },
+  });
+}
+
 export const taskGeneration = inngest.createFunction(
   {
     id: "task-generation",
     name: "Task Generation",
     retries: 3,
+    onFailure: async ({ event, error }) => {
+      const { prdId } = event.data.event.data;
+      if (prdId) {
+        await markTaskWorkflowFailed(
+          prdId,
+          error.message || "Task generation failed for an unknown reason."
+        );
+      }
+    },
   },
   { event: "prd/tasks.generate" },
   async ({ event, step }) => {
@@ -116,6 +173,8 @@ export const taskGeneration = inngest.createFunction(
 
       const data = prdData as PRDData;
 
+      const credentials = await resolveWorkspaceAiCredentials(workspaceId);
+
       const { object } = await aiGenerateObject({
         schema: tasksSchema,
         system: `You are a senior engineering lead breaking down a PRD into specific, actionable engineering tasks. Each task should be small enough for a single developer to complete in 1-3 days. Tasks should have clear acceptance criteria derived from the PRD.`,
@@ -132,6 +191,7 @@ Generate tasks that:
 - Have specific, testable acceptance criteria
 - Cover all user stories and acceptance criteria from the PRD
 - Are ordered by implementation priority/dependency`,
+        credentials,
       });
 
       return object.tasks;
@@ -166,8 +226,13 @@ Generate tasks that:
     await step.run("notify-completion", async () => {
       await updateWorkflowProgress(workflow.id, "notify-completion", 3);
 
-      await prisma.workflow.update({
-        where: { id: workflow.id },
+      // Scoped to non-terminal statuses so a concurrent cancellation is never
+      // overwritten by a late completion.
+      await prisma.workflow.updateMany({
+        where: {
+          id: workflow.id,
+          status: { in: [WorkflowStatus.RUNNING, WorkflowStatus.PENDING] },
+        },
         data: {
           status: WorkflowStatus.COMPLETED,
           completedSteps: TOTAL_STEPS,

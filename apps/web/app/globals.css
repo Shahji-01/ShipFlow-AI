@@ -352,6 +352,115 @@
   }
 }
 
+/* ==========================================================================
+   Hallmark · redesign: Marquee Hero (atmospheric) · tone: technical/premium
+   anchor hue: green-teal (preserved) · pre-emit critique: P5 H5 E4 S4 R4 V4
+   Appended below the existing token system — tokens + @tailwind untouched.
+   ========================================================================== */
+
+@layer base {
+  html,
+  body {
+    overflow-x: clip;
+  }
+}
+
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+  .text-pretty {
+    text-wrap: pretty;
+  }
+
+  /* Horizontal edge-fade mask for logo/stack marquees */
+  .mask-fade-x {
+    -webkit-mask-image: linear-gradient(
+      90deg,
+      transparent,
+      #000 10%,
+      #000 90%,
+      transparent
+    );
+    mask-image: linear-gradient(
+      90deg,
+      transparent,
+      #000 10%,
+      #000 90%,
+      transparent
+    );
+  }
+
+  .animate-marquee {
+    animation: marquee 36s linear infinite;
+  }
+
+  /* Luminous hero beam — layered radial + conic in brand hues */
+  .bg-hero-beam {
+    background:
+      radial-gradient(
+        60% 40% at 50% 0%,
+        hsl(var(--brand-from) / 0.28),
+        transparent 70%
+      ),
+      radial-gradient(
+        40% 40% at 15% 20%,
+        hsl(var(--brand-to) / 0.2),
+        transparent 70%
+      ),
+      radial-gradient(
+        40% 40% at 85% 15%,
+        hsl(var(--brand-via) / 0.2),
+        transparent 70%
+      );
+  }
+
+  /* Hairline gradient divider */
+  .divider-glow {
+    height: 1px;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      hsl(var(--primary) / 0.4),
+      transparent
+    );
+  }
+
+  /* Soft panel surface for feature showcase blocks */
+  .panel-glow {
+    box-shadow:
+      inset 0 1px 0 0 hsl(var(--foreground) / 0.04),
+      0 1px 2px hsl(0 0% 0% / 0.3),
+      0 24px 60px -24px hsl(var(--primary) / 0.35);
+  }
+
+  /* Subtle film-grain to kill gradient banding on dark atmospheric sections */
+  .noise {
+    position: relative;
+  }
+  .noise::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.025;
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+}
+
+@keyframes beam-drift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.8;
+  }
+  50% {
+    transform: translate3d(2%, -3%, 0) scale(1.08);
+    opacity: 1;
+  }
+}
+
 /* Custom scrollbar */
 ::-webkit-scrollbar {
   width: 12px;

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { aiGenerateObject } from "../lib/ai";
+import { aiGenerateObject, type AiCredentials } from "../lib/ai";
 
 /**
  * Schema for the AI completeness analysis result.
@@ -58,7 +58,8 @@ export async function analyzeFeatureRequest(
     question: string;
     answer: string | null;
     skipped?: boolean;
-  }>
+  }>,
+  credentials?: AiCredentials
 ): Promise<AnalysisResult> {
   const systemPrompt = `You are an expert product analyst reviewing feature requests for completeness and quality.
 
@@ -108,6 +109,7 @@ Also check if this functionality might already exist based on the project contex
     schema: analysisResultSchema,
     system: systemPrompt,
     prompt: userPrompt,
+    credentials,
   });
 
   return object;
@@ -133,7 +135,8 @@ export async function suggestClarificationAnswer(
   title: string,
   description: string,
   question: string,
-  currentDraft?: string
+  currentDraft?: string,
+  credentials?: AiCredentials
 ): Promise<string> {
   const system = `You are a product owner answering clarification questions about a feature request you submitted. Answer in the first person, concretely and concisely (2-4 sentences). Make reasonable, sensible assumptions consistent with the feature description rather than asking further questions. Do not restate the question.`;
 
@@ -150,6 +153,7 @@ ${currentDraft?.trim() ? `\nThere is an existing draft answer to refine and impr
     schema: suggestedAnswerSchema,
     system,
     prompt,
+    credentials,
   });
 
   return object.answer;

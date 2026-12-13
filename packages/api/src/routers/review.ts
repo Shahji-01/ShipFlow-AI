@@ -7,6 +7,7 @@ import {
 import { createTRPCRouter, workspaceProcedure, rateLimitMiddleware } from "../trpc";
 import { inngest } from "@shipflow/inngest";
 import { checkUsageLimit, USAGE_TYPES } from "../services/billing";
+import { resolveWorkspaceAiCredentials } from "../lib/ai-credentials";
 
 /**
  * Maximum number of successful review iterations per pull request.
@@ -197,6 +198,18 @@ export const reviewRouter = createTRPCRouter({
           message:
             usage.message ??
             "AI review credit limit reached for this billing cycle.",
+        });
+      }
+
+      // Require the workspace's own AI key before starting the review workflow.
+      const credentials = await resolveWorkspaceAiCredentials(
+        input.workspaceId
+      );
+      if (!credentials) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Add your own OpenAI or Anthropic API key in Settings → Integrations to use AI features.",
         });
       }
 

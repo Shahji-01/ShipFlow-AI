@@ -137,6 +137,20 @@ export default function PRDEditorPage() {
     })
   );
 
+  // An approved PRD is frozen — the only way back to editing is a formal
+  // revision request, which sets status to REVISION_NEEDED.
+  const requestRevision = useMutation(
+    trpc.prd.requestRevision.mutationOptions({
+      onSuccess: () => {
+        invalidatePrd();
+        toast.success("Revision requested — the PRD is editable again");
+      },
+      onError: (err) => {
+        toast.error(`Failed to request revision: ${err.message}`);
+      }
+    })
+  );
+
   const generatePrd = useMutation(
     trpc.featureRequest.triggerPRD.mutationOptions({
       onSuccess: () => {
@@ -320,6 +334,31 @@ export default function PRDEditorPage() {
             </svg>
             {showHistory ? "Hide History" : "Version History"}
           </button>
+          {isApproved && (
+            <button
+              onClick={() => {
+                if (!activeWorkspaceId || !featureRequestId) return;
+                const note = window.prompt(
+                  "Why does this PRD need revising?\n\nThis reopens it for editing and is recorded with the change."
+                );
+                if (!note?.trim()) return;
+                requestRevision.mutate({
+                  workspaceId: activeWorkspaceId,
+                  featureRequestId,
+                  note: note.trim(),
+                });
+              }}
+              disabled={requestRevision.isPending || !enabled}
+              title="Reopen this approved PRD for editing"
+              className="inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-warning/40 bg-warning/10 px-4 text-sm font-medium text-warning transition-colors hover:bg-warning/20 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4z" />
+              </svg>
+              {requestRevision.isPending ? "Requesting…" : "Request revision"}
+            </button>
+          )}
           <button
             onClick={() =>
               activeWorkspaceId &&

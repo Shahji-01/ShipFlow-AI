@@ -11,7 +11,11 @@ import {
   listRepoPullRequests,
   generateWebhookSecret,
 } from "../services/github";
-import { encryptSecret, decryptSecret } from "../lib/crypto";
+import {
+  encryptSecret,
+  decryptSecret,
+  SecretDecryptionError,
+} from "../lib/crypto";
 import { recordActivity } from "../services/activity";
 import { checkUsageLimit, USAGE_TYPES } from "../services/billing";
 import { logger } from "../lib/logger";
@@ -79,7 +83,25 @@ async function getUserGitHubToken(
     });
   }
 
-  return decryptSecret(account.accessToken);
+  try {
+    return decryptSecret(account.accessToken);
+  } catch (err) {
+    if (err instanceof SecretDecryptionError) {
+      // The stored token predates the current ENCRYPTION_KEY, so it can never be
+      // used again. Surfacing the raw crypto failure ("Unsupported state or
+      // unable to authenticate data") told the user nothing actionable.
+      logger.error("GitHub access token could not be decrypted", {
+        userId,
+        cause: err.message,
+      });
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message:
+          "Your saved GitHub credentials can no longer be read (the server's encryption key changed). Reconnect GitHub in Settings to restore access.",
+      });
+    }
+    throw err;
+  }
 }
 
 /** Derive the webhook callback URL from configured app URL. */

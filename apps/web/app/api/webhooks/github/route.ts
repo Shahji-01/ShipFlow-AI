@@ -4,6 +4,7 @@ import prisma from "@shipflow/database";
 import { inngest } from "@shipflow/inngest";
 import {
   decryptSecret,
+  SecretDecryptionError,
   rateLimitAsync,
   getClientIp,
   logger,
@@ -134,7 +135,29 @@ export async function POST(req: Request): Promise<Response> {
 
     // Validate HMAC-SHA256 signature (Requirement 4.7).
     // The stored secret is encrypted at rest — decrypt before comparing.
-    const webhookSecret = decryptSecret(repoRecord.webhookSecret);
+    let webhookSecret: string;
+    try {
+      webhookSecret = decryptSecret(repoRecord.webhookSecret);
+    } catch (err) {
+      if (err instanceof SecretDecryptionError) {
+        // Written under a previous ENCRYPTION_KEY, so no delivery from this repo
+        // can ever be verified until the webhook is recreated. Fail closed and
+        // say why, instead of throwing an opaque crypto error into a 500.
+        logger.error("GitHub webhook secret could not be decrypted", {
+          repo: repository.full_name,
+          deliveryId,
+        });
+        return NextResponse.json(
+          {
+            error:
+              "Webhook secret cannot be decrypted (server encryption key changed). Reconnect the repository to regenerate it.",
+          },
+          { status: 500 }
+        );
+      }
+      throw err;
+    }
+
     const isValid = verifyWebhookSignature(rawBody, signature, webhookSecret);
 
     if (!isValid) {

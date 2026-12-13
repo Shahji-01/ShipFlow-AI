@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { FeaturePhase, IssueCategory, ReviewStatus } from "@shipflow/database";
+import {
+  ApprovalStatus,
+  FeaturePhase,
+  IssueCategory,
+  ReviewStatus,
+} from "@shipflow/database";
 import { createTRPCRouter, workspaceProcedure } from "../trpc";
 
 const ALL_PHASES: FeaturePhase[] = [
@@ -54,75 +59,138 @@ export const analyticsRouter = createTRPCRouter({
       );
 
       // Shipped features for cycle-time and throughput calculations.
+      //
+      // The ship timestamp comes from the APPROVED approval that performed the
+      // HUMAN_APPROVAL → SHIPPED transition (written in the same transaction as
+      // the phase change, so it is authoritative). `updatedAt` was used before,
+      // which is wrong: it bumps on *any* later edit, so cycle time actually
+      // measured "creation → last touched" and editing an old shipped feature
+      // made it reappear in the 30-day throughput count.
       const shippedFeatures = await ctx.db.featureRequest.findMany({
         where: {
           phase: FeaturePhase.SHIPPED,
           project: { workspaceId: input.workspaceId },
         },
-        select: { createdAt: true, updatedAt: true },
-      });
-
-      const shippedInWindow = shippedFeatures.filter(
-        (f) => f.updatedAt >= windowStart
-      ).length;
-
-      // Average cycle time (days) from creation to shipped.
-      const avgCycleTimeDays =
-        shippedFeatures.length > 0
-          ? shippedFeatures.reduce(
-              (sum, f) =>
-                sum +
-                (f.updatedAt.getTime() - f.createdAt.getTime()) / MS_PER_DAY,
-              0
-            ) / shippedFeatures.length
-          : 0;
-
-      // AI review aggregates (scoped to this workspace's repositories).
-      const reviews = await ctx.db.aIReview.findMany({
-        where: {
-          pullRequest: {
-            repository: { project: { workspaceId: input.workspaceId } },
+        select: {
+          createdAt: true,
+          approvals: {
+            where: { status: ApprovalStatus.APPROVED, decidedAt: { not: null } },
+            orderBy: { decidedAt: "desc" },
+            take: 1,
+            select: { decidedAt: true },
           },
         },
-        select: {
-          status: true,
-          issues: { select: { category: true } },
-        },
       });
 
-      const completedReviews = reviews.filter(
-        (r) => r.status === ReviewStatus.COMPLETED
-      );
-      const reviewsWithBlocking = completedReviews.filter((r) =>
-        r.issues.some((i) => i.category === IssueCategory.BLOCKING)
-      ).length;
+      // Features shipped before approvals were recorded (or via direct data
+      // edits) have no trustworthy ship date. They are reported separately
+      // rather than silently averaged in with a fabricated timestamp.
+      const cycleTimes: number[] = [];
+      let shippedInWindow = 0;
+      let shippedWithoutDate = 0;
 
-      const totalReviews = reviews.length;
+      for (const feature of shippedFeatures) {
+        const shippedAt = feature.approvals[0]?.decidedAt;
+        if (!shippedAt) {
+          shippedWithoutDate += 1;
+          continue;
+        }
+        if (shippedAt >= windowStart) shippedInWindow += 1;
+        cycleTimes.push(
+          (shippedAt.getTime() - feature.createdAt.getTime()) / MS_PER_DAY
+        );
+      }
+
+      // Null (not 0) when nothing has shipped — "0d" read as an instant cycle.
+      const avgCycleTimeDays =
+        cycleTimes.length > 0
+          ? Math.round(
+              (cycleTimes.reduce((a, b) => a + b, 0) / cycleTimes.length) * 10
+            ) / 10
+          : null;
+
+      // AI review aggregates (scoped to this workspace's repositories).
+      // Counted in the database rather than by loading every review and its
+      // issues into memory.
+      const reviewScope = {
+        pullRequest: {
+          repository: { project: { workspaceId: input.workspaceId } },
+        },
+      };
+
+      // Review metrics are limited to the lookback window: reviews by when they
+      // were requested (`createdAt`), completions and the derived rates by when
+      // they finished (`completedAt`, always written alongside status COMPLETED).
+      // Lifetime totals come back alongside them for context.
+      const [
+        totalReviews,
+        completedReviews,
+        reviewsWithBlocking,
+        totalReviewsAllTime,
+        completedReviewsAllTime,
+      ] = await Promise.all([
+        ctx.db.aIReview.count({
+          where: { ...reviewScope, createdAt: { gte: windowStart } },
+        }),
+        ctx.db.aIReview.count({
+          where: {
+            ...reviewScope,
+            status: ReviewStatus.COMPLETED,
+            completedAt: { gte: windowStart },
+          },
+        }),
+        ctx.db.aIReview.count({
+          where: {
+            ...reviewScope,
+            status: ReviewStatus.COMPLETED,
+            completedAt: { gte: windowStart },
+            issues: { some: { category: IssueCategory.BLOCKING } },
+          },
+        }),
+        ctx.db.aIReview.count({ where: reviewScope }),
+        ctx.db.aIReview.count({
+          where: { ...reviewScope, status: ReviewStatus.COMPLETED },
+        }),
+      ]);
+
+      // Null (not 0) with no completed reviews in the window, so the UI can show
+      // "—" instead of "0%", which read as though every review had failed.
       const passRate =
-        completedReviews.length > 0
-          ? (completedReviews.length - reviewsWithBlocking) /
-            completedReviews.length
-          : 0;
+        completedReviews > 0
+          ? Math.round(
+              ((completedReviews - reviewsWithBlocking) / completedReviews) * 100
+            )
+          : null;
       const blockingRate =
-        completedReviews.length > 0
-          ? reviewsWithBlocking / completedReviews.length
-          : 0;
+        completedReviews > 0
+          ? Math.round((reviewsWithBlocking / completedReviews) * 100)
+          : null;
 
       return {
         windowDays: input.windowDays,
+        // Lifetime figures: a total, and a snapshot of where features sit now.
         totalFeatures,
         featuresByPhase,
         shipped: {
           total: shippedFeatures.length,
           inWindow: shippedInWindow,
-          avgCycleTimeDays: Math.round(avgCycleTimeDays * 10) / 10,
+          /** Shipped features with a recorded approval date (basis of the average). */
+          measured: cycleTimes.length,
+          /** Shipped features with no recorded approval date. */
+          missingDate: shippedWithoutDate,
+          avgCycleTimeDays,
         },
+        // All review figures below cover the last `windowDays` days.
         reviews: {
           total: totalReviews,
-          completed: completedReviews.length,
+          completed: completedReviews,
           withBlocking: reviewsWithBlocking,
-          passRate: Math.round(passRate * 100), // percentage 0-100
-          blockingRate: Math.round(blockingRate * 100),
+          passRate, // percentage 0-100, or null when there is nothing to rate
+          blockingRate,
+          allTime: {
+            total: totalReviewsAllTime,
+            completed: completedReviewsAllTime,
+          },
         },
       };
     }),

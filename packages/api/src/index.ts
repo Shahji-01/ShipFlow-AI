@@ -64,7 +64,12 @@ export {
   createRazorpayPaymentLink,
   cancelRazorpaySubscription,
 } from "./services/razorpay";
-export { encryptSecret, decryptSecret, isEncrypted } from "./lib/crypto";
+export {
+  encryptSecret,
+  decryptSecret,
+  isEncrypted,
+  SecretDecryptionError,
+} from "./lib/crypto";
 export { rateLimit, rateLimitAsync, getClientIp, type RateLimitResult } from "./lib/rate-limit";
 export { claimWebhookEvent } from "./lib/webhook-idempotency";
 export { logger } from "./lib/logger";

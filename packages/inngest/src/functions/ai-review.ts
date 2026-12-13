@@ -11,6 +11,7 @@ import prisma, {
 import { Octokit } from "octokit";
 import { z } from "zod";
 import { aiGenerateObject } from "../ai";
+import { resolveWorkspaceAiCredentials } from "../ai-credentials";
 import { decryptSecret } from "../crypto";
 
 /**
@@ -285,9 +286,11 @@ export const aiReview = inngest.createFunction(
         },
       });
 
-      // Run QA review via AI SDK
+      // Run QA review via AI SDK (using the workspace's own key when set)
+      const credentials = await resolveWorkspaceAiCredentials(workspaceId);
       const { object } = await aiGenerateObject({
         schema: qaReviewResultSchema,
+        credentials,
         system: `You are an expert QA engineer performing a thorough code review. Review code changes against PRD requirements, acceptance criteria, engineering tasks, security concerns, performance considerations, edge cases, and code quality.
 
 Categorize issues as:

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Button,
@@ -45,13 +46,16 @@ function getInitials(name: string | null | undefined, email: string): string {
 export default function WorkspaceSettingsPage() {
   const trpc = useTRPC();
   const qc = useQueryClient();
-  const { activeWorkspaceId, activeWorkspace } = useWorkspace();
+  const router = useRouter();
+  const { activeWorkspaceId, activeWorkspace, workspaces, setActiveWorkspaceId } =
+    useWorkspace();
   const isAdmin = activeWorkspace?.role === "ADMIN";
   const enabled = !!activeWorkspaceId;
 
   const [workspaceName, setWorkspaceName] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<Role>("MEMBER");
+  const [deleteConfirm, setDeleteConfirm] = useState("");
 
   const {
     data: workspace,
@@ -113,6 +117,23 @@ export default function WorkspaceSettingsPage() {
       onSuccess: invalidateMembers,
     })
   );
+
+  const deleteWorkspace = useMutation(
+    trpc.workspace.delete.mutationOptions({
+      onSuccess: () => {
+        // Move off the deleted workspace before the list refetches, otherwise
+        // every page keeps querying an id that no longer exists.
+        const next = workspaces.find((w) => w.id !== activeWorkspaceId);
+        if (next) setActiveWorkspaceId(next.id);
+        qc.invalidateQueries();
+        setDeleteConfirm("");
+        router.push("/dashboard");
+      },
+    })
+  );
+
+  const deleteNameMatches =
+    !!workspace?.name && deleteConfirm.trim() === workspace.name;
 
   function handleSaveName() {
     if (!activeWorkspaceId || !workspaceName.trim()) return;
@@ -362,6 +383,100 @@ export default function WorkspaceSettingsPage() {
           )}
         </CardContent>
       </Card>
+
+      {/* Projects — name, description, review guidelines, archive, delete */}
+      <ProjectsCard
+        workspaceId={activeWorkspaceId}
+        canEdit={activeWorkspace?.role === "ADMIN" || activeWorkspace?.role === "MEMBER"}
+      />
+
+      {/* Danger Zone — delete workspace (ADMIN only) */}
+      {isAdmin && (
+        <Card className="border border-destructive/30 bg-card">
+          <CardHeader>
+            <CardTitle className="font-display text-destructive">
+              Danger Zone
+            </CardTitle>
+            <CardDescription>
+              Deleting a workspace is permanent and cannot be undone.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="rounded-xl border border-destructive/20 bg-destructive/5 p-4">
+              <p className="text-sm font-medium text-foreground">
+                This will permanently delete{" "}
+                <span className="font-semibold">
+                  {workspace?.name ?? "this workspace"}
+                </span>{" "}
+                and everything in it:
+              </p>
+              <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-muted-foreground">
+                <li>
+                  {workspace?._count.projects ?? 0} project
+                  {workspace?._count.projects === 1 ? "" : "s"}, with their
+                  feature requests, PRDs and tasks
+                </li>
+                <li>
+                  Connected repositories, pull requests and AI review history
+                </li>
+                <li>
+                  {workspace?._count.members ?? 0} membership
+                  {workspace?._count.members === 1 ? "" : "s"}, pending
+                  invitations, activity and notifications
+                </li>
+                <li>Billing subscription and usage records for this workspace</li>
+              </ul>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="delete-confirm">
+                Type{" "}
+                <span className="font-semibold text-foreground">
+                  {workspace?.name}
+                </span>{" "}
+                to confirm
+              </Label>
+              <Input
+                id="delete-confirm"
+                value={deleteConfirm}
+                onChange={(e) => setDeleteConfirm(e.target.value)}
+                placeholder={workspace?.name ?? ""}
+                autoComplete="off"
+                className="max-w-sm"
+                disabled={deleteWorkspace.isPending}
+              />
+            </div>
+
+            <div className="flex items-center gap-3">
+              <Button
+                variant="outline"
+                className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                disabled={!deleteNameMatches || deleteWorkspace.isPending}
+                onClick={() => {
+                  if (!activeWorkspaceId || !deleteNameMatches) return;
+                  deleteWorkspace.mutate({ workspaceId: activeWorkspaceId });
+                }}
+              >
+                {deleteWorkspace.isPending
+                  ? "Deleting…"
+                  : "Delete this workspace"}
+              </Button>
+              {workspaces.length === 1 && (
+                <span className="text-xs text-muted-foreground">
+                  This is your only workspace — you&apos;ll be asked to create a
+                  new one.
+                </span>
+              )}
+            </div>
+
+            {deleteWorkspace.isError && (
+              <p className="text-sm text-destructive">
+                {deleteWorkspace.error.message}
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }
@@ -373,8 +488,395 @@ function PageHeader() {
         Workspace Settings
       </h1>
       <p className="mt-1 text-sm text-muted-foreground">
-        Manage your workspace settings and team members
+        Manage your workspace settings, projects, and team members
       </p>
     </div>
+  );
+}
+
+/* ─── Projects ──────────────────────────────────────────── */
+
+const GUIDELINES_MAX = 4000;
+
+interface ProjectRow {
+  id: string;
+  name: string;
+  description: string | null;
+  reviewGuidelines: string | null;
+  archived: boolean;
+  _count: { featureRequests: number; repositories: number };
+}
+
+interface ProjectDraft {
+  name: string;
+  description: string;
+  reviewGuidelines: string;
+  archived: boolean;
+}
+
+function toDraft(project: ProjectRow): ProjectDraft {
+  return {
+    name: project.name,
+    description: project.description ?? "",
+    reviewGuidelines: project.reviewGuidelines ?? "",
+    archived: project.archived,
+  };
+}
+
+/**
+ * Project management: rename, describe, archive, delete, and set the review
+ * guidelines that the AI code reviewer applies to this project's pull requests.
+ */
+function ProjectsCard({
+  workspaceId,
+  canEdit,
+}: {
+  workspaceId: string;
+  canEdit: boolean;
+}) {
+  const trpc = useTRPC();
+  const qc = useQueryClient();
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<ProjectDraft | null>(null);
+  const [showNew, setShowNew] = useState(false);
+  const [newProject, setNewProject] = useState({ name: "", description: "" });
+
+  const { data: projects, isLoading, isError } = useQuery(
+    trpc.project.list.queryOptions({ workspaceId, includeArchived: true })
+  );
+
+  function invalidateProjects() {
+    qc.invalidateQueries({ queryKey: trpc.project.list.queryKey() });
+  }
+
+  const createProject = useMutation(
+    trpc.project.create.mutationOptions({
+      onSuccess: () => {
+        invalidateProjects();
+        setNewProject({ name: "", description: "" });
+        setShowNew(false);
+      },
+    })
+  );
+
+  const updateProject = useMutation(
+    trpc.project.update.mutationOptions({
+      onSuccess: () => {
+        invalidateProjects();
+        setEditingId(null);
+        setDraft(null);
+      },
+    })
+  );
+
+  const deleteProject = useMutation(
+    trpc.project.delete.mutationOptions({
+      onSuccess: () => {
+        invalidateProjects();
+        setEditingId(null);
+        setDraft(null);
+      },
+    })
+  );
+
+  const rows = (projects ?? []) as unknown as ProjectRow[];
+
+  function startEdit(project: ProjectRow) {
+    setEditingId(project.id);
+    setDraft(toDraft(project));
+  }
+
+  function handleSave(project: ProjectRow) {
+    if (!draft) return;
+    updateProject.mutate({
+      workspaceId,
+      id: project.id,
+      name: draft.name.trim(),
+      description: draft.description.trim(),
+      // Empty clears the guidelines rather than storing a blank string.
+      reviewGuidelines: draft.reviewGuidelines.trim() || null,
+      archived: draft.archived,
+    });
+  }
+
+  function handleDelete(project: ProjectRow) {
+    const { featureRequests, repositories } = project._count;
+    const warning =
+      `Delete "${project.name}"?\n\n` +
+      `This permanently removes ${featureRequests} feature request(s) with their PRDs and tasks, ` +
+      `and ${repositories} connected repositor${repositories === 1 ? "y" : "ies"} with their pull requests and reviews.\n\n` +
+      `This cannot be undone.`;
+    if (!confirm(warning)) return;
+    deleteProject.mutate({ workspaceId, id: project.id });
+  }
+
+  return (
+    <Card className="border border-border bg-card">
+      <CardHeader>
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <CardTitle className="font-display">Projects</CardTitle>
+            <CardDescription>
+              Group feature requests and repositories, and set the standards the AI
+              reviewer applies
+            </CardDescription>
+          </div>
+          {canEdit && (
+            <Button
+              variant="outline"
+              className="shrink-0"
+              onClick={() => setShowNew((v) => !v)}
+            >
+              {showNew ? "Cancel" : "New project"}
+            </Button>
+          )}
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {showNew && canEdit && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newProject.name.trim() || createProject.isPending) return;
+              createProject.mutate({
+                workspaceId,
+                name: newProject.name.trim(),
+                description: newProject.description.trim() || undefined,
+              });
+            }}
+            className="space-y-3 rounded-xl border border-border bg-secondary/30 p-4"
+          >
+            <div className="space-y-2">
+              <Label htmlFor="new-project-name">Name</Label>
+              <Input
+                id="new-project-name"
+                value={newProject.name}
+                onChange={(e) =>
+                  setNewProject((p) => ({ ...p, name: e.target.value }))
+                }
+                maxLength={100}
+                placeholder="Payments Service"
+                disabled={createProject.isPending}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="new-project-description">Description</Label>
+              <Input
+                id="new-project-description"
+                value={newProject.description}
+                onChange={(e) =>
+                  setNewProject((p) => ({ ...p, description: e.target.value }))
+                }
+                maxLength={500}
+                placeholder="Optional"
+                disabled={createProject.isPending}
+              />
+            </div>
+            <div className="flex items-center gap-3">
+              <Button
+                type="submit"
+                className="bg-brand-gradient text-primary-foreground transition-all hover:opacity-90"
+                disabled={createProject.isPending || !newProject.name.trim()}
+              >
+                {createProject.isPending ? "Creating..." : "Create project"}
+              </Button>
+              {createProject.isError && (
+                <span className="text-sm text-destructive">
+                  {createProject.error.message}
+                </span>
+              )}
+            </div>
+          </form>
+        )}
+
+        {isLoading ? (
+          <div className="space-y-3">
+            {[0, 1].map((i) => (
+              <div key={i} className="h-16 animate-pulse rounded-xl bg-muted" />
+            ))}
+          </div>
+        ) : isError ? (
+          <p className="text-sm text-destructive">Failed to load projects.</p>
+        ) : rows.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No projects yet. Create one to start submitting feature requests.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {rows.map((project) => {
+              const isEditing = editingId === project.id;
+              return (
+                <div
+                  key={project.id}
+                  className="rounded-xl border border-border p-4"
+                >
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <p className="text-sm font-medium text-foreground">
+                          {project.name}
+                        </p>
+                        {project.archived && (
+                          <span className="rounded-full border border-border bg-secondary px-2 py-0.5 text-xs text-muted-foreground">
+                            Archived
+                          </span>
+                        )}
+                        {project.reviewGuidelines && (
+                          <span className="rounded-full border border-primary/20 bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
+                            Review guidelines set
+                          </span>
+                        )}
+                      </div>
+                      {project.description && (
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          {project.description}
+                        </p>
+                      )}
+                      <p className="mt-1 text-xs text-muted-foreground/70">
+                        {project._count.featureRequests} feature
+                        {project._count.featureRequests === 1 ? "" : "s"} ·{" "}
+                        {project._count.repositories} repositor
+                        {project._count.repositories === 1 ? "y" : "ies"}
+                      </p>
+                    </div>
+                    {canEdit && (
+                      <Button
+                        variant="outline"
+                        className="h-8 shrink-0 text-xs"
+                        onClick={() =>
+                          isEditing ? setEditingId(null) : startEdit(project)
+                        }
+                      >
+                        {isEditing ? "Close" : "Edit"}
+                      </Button>
+                    )}
+                  </div>
+
+                  {isEditing && draft && (
+                    <div className="mt-4 space-y-4 border-t border-border pt-4">
+                      <div className="space-y-2">
+                        <Label htmlFor={`name-${project.id}`}>Name</Label>
+                        <Input
+                          id={`name-${project.id}`}
+                          value={draft.name}
+                          onChange={(e) =>
+                            setDraft({ ...draft, name: e.target.value })
+                          }
+                          maxLength={100}
+                          className="max-w-sm"
+                        />
+                      </div>
+
+                      <div className="space-y-2">
+                        <Label htmlFor={`description-${project.id}`}>
+                          Description
+                        </Label>
+                        <Input
+                          id={`description-${project.id}`}
+                          value={draft.description}
+                          onChange={(e) =>
+                            setDraft({ ...draft, description: e.target.value })
+                          }
+                          maxLength={500}
+                        />
+                      </div>
+
+                      <div className="space-y-2">
+                        <Label htmlFor={`guidelines-${project.id}`}>
+                          AI review guidelines
+                        </Label>
+                        <p className="text-xs text-muted-foreground">
+                          Applied to every AI code review in this project. The
+                          reviewer treats violations with the severity your wording
+                          implies, so &quot;must&quot; reads as blocking.
+                        </p>
+                        <textarea
+                          id={`guidelines-${project.id}`}
+                          value={draft.reviewGuidelines}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              reviewGuidelines: e.target.value.slice(
+                                0,
+                                GUIDELINES_MAX
+                              ),
+                            })
+                          }
+                          rows={8}
+                          maxLength={GUIDELINES_MAX}
+                          placeholder={
+                            "All exported functions must have JSDoc with @param and @returns.\nNever use `any` in TypeScript.\nEvery HTTP handler must validate its input before use."
+                          }
+                          className="w-full rounded-xl border border-border bg-background px-3.5 py-2.5 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 transition-colors focus-visible:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                        />
+                        <p className="text-xs text-muted-foreground">
+                          {draft.reviewGuidelines.length}/{GUIDELINES_MAX}{" "}
+                          characters
+                        </p>
+                      </div>
+
+                      <label className="flex items-center gap-2 text-sm text-foreground">
+                        <input
+                          type="checkbox"
+                          checked={draft.archived}
+                          onChange={(e) =>
+                            setDraft({ ...draft, archived: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded border-border accent-primary"
+                        />
+                        Archived — hidden from project pickers
+                      </label>
+
+                      <div className="flex flex-wrap items-center gap-3 border-t border-border pt-4">
+                        <Button
+                          className="bg-brand-gradient text-primary-foreground transition-all hover:opacity-90"
+                          onClick={() => handleSave(project)}
+                          disabled={
+                            updateProject.isPending ||
+                            !draft.name.trim() ||
+                            JSON.stringify(draft) ===
+                              JSON.stringify(toDraft(project))
+                          }
+                        >
+                          {updateProject.isPending ? "Saving..." : "Save changes"}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          onClick={() => {
+                            setEditingId(null);
+                            setDraft(null);
+                          }}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          variant="outline"
+                          className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                          onClick={() => handleDelete(project)}
+                          disabled={deleteProject.isPending}
+                        >
+                          {deleteProject.isPending ? "Deleting..." : "Delete project"}
+                        </Button>
+                        {updateProject.isError && (
+                          <span className="text-sm text-destructive">
+                            {updateProject.error.message}
+                          </span>
+                        )}
+                        {deleteProject.isError && (
+                          <span className="text-sm text-destructive">
+                            {deleteProject.error.message}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }
